@@ -303,7 +303,7 @@ else
     grep -qxF "${name#sha256:}" "$protected" && continue
     # An index in front of a protected child belongs to a kept attestation.
     kids=$(index_children "$name") || kids=
-    if [ -n "$kids" ] && printf '%s\n' "$kids" | grep -qxF -f "$protected"; then
+    if [ -n "$kids" ] && grep -qxF -f "$protected" <<<"$kids"; then
       continue
     fi
     printf '%s\t%s\n' "$id" "$name" >>"$untagged_plan"

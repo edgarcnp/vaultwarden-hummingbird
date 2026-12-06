@@ -21,8 +21,8 @@ fetch "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_
   "$work/actionlint.tgz"
 tar -xzf "$work/actionlint.tgz" -C "$work"
 
-fetch "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz" \
-  "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198" \
+fetch "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz" \
+  "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754" \
   "$work/shellcheck.tar.xz"
 tar -xJf "$work/shellcheck.tar.xz" -C "$work"
 
@@ -32,5 +32,5 @@ fetch "https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-L
 chmod +x "$work/hadolint"
 
 "$work/actionlint" -color
-"$work/shellcheck-v0.11.0/shellcheck" scripts/*.sh
+"$work/shellcheck-v0.12.0/shellcheck" scripts/*.sh
 "$work/hadolint" Containerfile
