@@ -790,6 +790,51 @@ fn an_unreachable_restore_records_a_scope_sentinel() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A sentinel from an unreachable boot must not clear silently when a later
+/// boot can reach the bucket but finds a locally generated replacement. The
+/// differing path stays recorded (the sentinel itself may go), so the push
+/// still cannot shadow the bucket's copy.
+#[test]
+fn a_sentinel_boot_records_a_differing_local_replacement() {
+    let root = std::env::temp_dir().join(format!("vw-sup-sent2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("rsa_key"), b"newkey").unwrap();
+    let old = "a".repeat(64);
+    let manifest = format!("v1\n{old} 6 rsa_key\n");
+    let (endpoint, _seen) = fake_bucket(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && path.ends_with("/manifest") {
+            (200, manifest.clone().into_bytes())
+        } else if line.starts_with("GET") && path.ends_with("/tombstones") {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, empty_listing())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    let cfg = sync_cfg(&endpoint);
+    let mut sentinel: BTreeSet<String> = BTreeSet::new();
+    sentinel.insert(CRITICAL_SENTINEL.to_string());
+    write_incomplete(&root, &cfg, &sentinel);
+
+    assert!(
+        restore_critical_at(&Roots::one(&root), &cfg, || false),
+        "the pass itself completed"
+    );
+    let record = read_incomplete(&root, &cfg);
+    assert!(
+        record.contains("rsa_key"),
+        "the differing local key stays blocking: {record:?}"
+    );
+    assert!(
+        !record.contains(CRITICAL_SENTINEL),
+        "the reachable pass clears the sentinel"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The incomplete-restore record is sidecar state, scoped to the remote
 /// identity like every other sidecar.
 #[test]

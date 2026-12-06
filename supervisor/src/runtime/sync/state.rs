@@ -601,8 +601,14 @@ fn restore_scoped_at(
     let mut kept = 0usize;
     let mut deleted = 0usize;
     let mut invalid_pulls: BTreeSet<String> = BTreeSet::new();
+    let sentinel_incomplete = match scope {
+        RestoreScope::Critical => incomplete.contains(CRITICAL_SENTINEL),
+        RestoreScope::Bulk => incomplete.contains(BULK_SENTINEL),
+        #[cfg(test)]
+        RestoreScope::All => false,
+    };
     for target in targets {
-        let was_incomplete = incomplete.contains(&target.rel);
+        let was_incomplete = incomplete.contains(&target.rel) || sentinel_incomplete;
         if tombstones.contains(&target.rel) {
             incomplete.remove(&target.rel);
             deleted += 1;
@@ -625,11 +631,16 @@ fn restore_scoped_at(
         let local_path = roots.local(&target.rel, cfg.state_file.as_deref());
         let local = local_path.to_string_lossy().into_owned();
         if !should_pull(Path::new(&local)) {
-            // Fill-only: the local copy wins. If it was recorded incomplete,
-            // clear the block only when it now matches the bucket's hash; a
-            // locally generated replacement key must keep blocking pushes.
-            if was_incomplete && local_matches(&local, &target) {
-                incomplete.remove(&target.rel);
+            // Fill-only: the local copy wins. If the path (or its whole
+            // scope) was recorded incomplete, clear the block only when the
+            // local bytes match the bucket's hash; a locally generated
+            // replacement key must keep blocking pushes.
+            if was_incomplete {
+                if local_matches(&local, &target) {
+                    incomplete.remove(&target.rel);
+                } else {
+                    incomplete.insert(target.rel.clone());
+                }
             }
             kept += 1;
             continue;
