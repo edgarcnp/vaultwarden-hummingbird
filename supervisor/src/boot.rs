@@ -10,7 +10,7 @@
 //! | RestoreState | non-fatal (skips)                  | logged; continue, but the   |
 //! |              |                                    | incomplete marker blocks    |
 //! |              |                                    | replacing critical entries  |
-//! | Tailscaled   | —                                  | exit 1: no Tailscale, no    |
+//! | Tailscaled   | exit 0 (observed before spawn)     | exit 1: no Tailscale, no    |
 //! |              |                                    | reachable vault             |
 //! | DaemonWait   | exit 0 (clean boot abort)          | exit 1                      |
 //! | TailscaleUp  | exit 0 (observed first)            | exit 1                      |

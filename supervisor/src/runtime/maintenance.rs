@@ -69,10 +69,64 @@ impl Token {
     }
 }
 
-/// Periodic invocation; the token is the run's abort source.
-type RunFn = Box<dyn Fn(&Token) + Send>;
+/// Ceiling on the reactor's own drain escape. Compose's 180-second grace
+/// starts at the stop signal, and child teardown (up to `TERM_GRACE` plus a
+/// quiesce pass) runs before the drain; a stuck flush must be abandoned well
+/// inside that window so this process exits before an orchestrator SIGKILL.
+const DRAIN_HARD_CAP: Duration = Duration::from_secs(150);
+
+/// Periodic invocation; the token is the run's abort source. The bool is
+/// whether the task actually persisted (the value the reactor tracks).
+type RunFn = Box<dyn Fn(&Token) -> bool + Send>;
 /// Final invocation; the closure receives the deadline-based abort.
-type FinishFn = Box<dyn Fn(&(dyn Fn() -> bool + Sync)) + Send>;
+type FinishFn = Box<dyn Fn(&(dyn Fn() -> bool + Sync)) -> bool + Send>;
+
+/// What the reactor remembers about one persistence task.
+#[derive(Default)]
+struct TaskStatus {
+    /// Consecutive runs that did not persist; reset by a success.
+    failures: usize,
+    /// Unix seconds of the last successful run; 0 = none yet.
+    last_success_unix: u64,
+}
+
+impl TaskStatus {
+    /// Record one run's result and escalate a persistent failure without
+    /// flooding the log: first failure, third, then every tenth.
+    fn record(&mut self, name: &str, ok: bool) {
+        if ok {
+            self.failures = 0;
+            self.last_success_unix = unix_now();
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.failures != 1 && self.failures != 3 && !self.failures.is_multiple_of(10) {
+            return;
+        }
+        if self.last_success_unix == 0 {
+            log::err(&format!(
+                "maintenance: {name} has failed {} consecutive time(s); no successful \
+                 run yet — check the S3 settings and the container log",
+                self.failures
+            ));
+        } else {
+            log::err(&format!(
+                "maintenance: {name} has failed {} consecutive time(s); the last \
+                 success was {} seconds ago — RPO is growing",
+                self.failures,
+                unix_now().saturating_sub(self.last_success_unix)
+            ));
+        }
+    }
+}
+
+/// Unix seconds; 0 when the clock is unavailable (the status shows "never").
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// One schedulable task: a periodic run (disabled when `cadence` is `None`)
 /// plus an optional final flush at drain. Constructors capture their config;
@@ -91,6 +145,8 @@ pub(crate) struct Task {
     run: RunFn,
     /// The optional final flush at drain.
     finish: Option<FinishFn>,
+    /// Last success / consecutive failures, updated by the scheduler.
+    status: TaskStatus,
 }
 
 impl Task {
@@ -108,6 +164,7 @@ impl Task {
                 backup_tick(&periodic, || token.stopping() || Instant::now() >= deadline)
             }),
             finish: Some(Box::new(move |abort| backup_tick(&cfg, abort))),
+            status: TaskStatus::default(),
         }
     }
 
@@ -122,14 +179,17 @@ impl Task {
             cadence: None,
             once: true,
             run: Box::new(move |token| {
-                if !restore_bulk(&cfg, || token.stopping()) {
+                let ok = restore_bulk(&cfg, || token.stopping());
+                if !ok {
                     log::err(
                         "state restore: user content is incomplete; pushes will not \
                          delete or replace the affected paths, and a later boot retries",
                     );
                 }
+                ok
             }),
             finish: None,
+            status: TaskStatus::default(),
         }
     }
 
@@ -157,12 +217,11 @@ impl Task {
                              the first push continues without it",
                         );
                     }
-                    let _ = sync_state(&periodic, || token.stopping());
+                    sync_state(&periodic, || token.stopping())
                 }
             }),
-            finish: Some(Box::new(move |abort| {
-                let _ = sync_state(&cfg, abort);
-            })),
+            finish: Some(Box::new(move |abort| sync_state(&cfg, abort))),
+            status: TaskStatus::default(),
         }
     }
 }
@@ -204,7 +263,17 @@ impl Reactor {
     /// Start the reactor for the given tasks; `Ok(None)` when there is nothing
     /// to schedule. A thread that cannot start is a failed boot, not a degraded
     /// one: maintenance silently ceasing to exist is worse than refusing to run.
+    #[cfg(test)]
     pub fn start(tasks: Vec<Task>) -> std::io::Result<Option<Self>> {
+        Self::start_with_status(tasks, None)
+    }
+
+    /// [`Self::start`] with an optional 0600 status sidecar. The watch loop
+    /// passes `/state/.maintenance-status`; tests omit it.
+    pub fn start_with_status(
+        tasks: Vec<Task>,
+        status_path: Option<std::path::PathBuf>,
+    ) -> std::io::Result<Option<Self>> {
         if tasks.is_empty() {
             return Ok(None);
         }
@@ -213,7 +282,7 @@ impl Reactor {
         let thread_token = Arc::clone(&token);
         let handle = std::thread::Builder::new()
             .name("maintenance".into())
-            .spawn(move || run(tasks, rx, thread_token))?;
+            .spawn(move || run(tasks, rx, thread_token, status_path))?;
         Ok(Some(Self { token, tx, handle }))
     }
 
@@ -240,8 +309,10 @@ impl Reactor {
         // The wait bound leaves room for the in-flight tick, the flush's
         // whole budget, and one stuck S3 call. A hurry-up observed while
         // draining bounds the wait from that moment instead, so a second
-        // stop signal actually shortens the shutdown.
-        let hard_stop = Instant::now() + budget + SYNC_TIMEOUT;
+        // stop signal actually shortens the shutdown. Cap it below the
+        // orchestrator's grace: child teardown already consumed part of
+        // that window, and the supervisor must exit before a SIGKILL.
+        let hard_stop = Instant::now() + (budget + SYNC_TIMEOUT).min(DRAIN_HARD_CAP);
         let mut forced_at: Option<Instant> = None;
         loop {
             if self.handle.is_finished() {
@@ -254,7 +325,7 @@ impl Reactor {
                 forced_at = Some(Instant::now());
             }
             let bound = match forced_at {
-                Some(at) => at + forced_budget + SYNC_TIMEOUT,
+                Some(at) => at + (forced_budget + SYNC_TIMEOUT).min(DRAIN_HARD_CAP),
                 None => hard_stop,
             };
             if Instant::now() >= bound {
@@ -271,7 +342,12 @@ impl Reactor {
 
 /// Scheduler loop: run each due task (sequentially, in declaration order),
 /// then sleep until the earliest next due time or a drain command.
-fn run(mut tasks: Vec<Task>, rx: Receiver<Command>, token: Arc<Token>) {
+fn run(
+    mut tasks: Vec<Task>,
+    rx: Receiver<Command>,
+    token: Arc<Token>,
+    status_path: Option<std::path::PathBuf>,
+) {
     let mut due: Vec<Option<Instant>> = tasks
         .iter()
         .map(|task| {
@@ -295,9 +371,11 @@ fn run(mut tasks: Vec<Task>, rx: Receiver<Command>, token: Arc<Token>) {
                 if token.stopping() {
                     continue;
                 }
-                (task.run)(&token);
+                let ok = (task.run)(&token);
+                task.status.record(task.name, ok);
             }
         }
+        write_status(status_path.as_deref(), &tasks);
         let next = due.iter().flatten().min().copied();
         let timeout = next.map(|at| at.saturating_duration_since(Instant::now()));
         match wait_for_command(&rx, timeout) {
@@ -305,7 +383,8 @@ fn run(mut tasks: Vec<Task>, rx: Receiver<Command>, token: Arc<Token>) {
                 budget,
                 forced_budget,
             }) => {
-                flush(tasks, budget, forced_budget, &token);
+                flush(&mut tasks, budget, forced_budget, &token);
+                write_status(status_path.as_deref(), &tasks);
                 return;
             }
             Wait::Timeout => {}
@@ -332,7 +411,7 @@ fn wait_for_command(rx: &Receiver<Command>, timeout: Option<Duration>) -> Wait {
 /// Run the final flushes in task order, sharing the remaining budget across
 /// the tasks still due so one slow flush cannot starve the next; once the
 /// deadline passes, later tasks are skipped rather than started.
-fn flush(tasks: Vec<Task>, budget: Duration, forced_budget: Duration, token: &Token) {
+fn flush(tasks: &mut [Task], budget: Duration, forced_budget: Duration, token: &Token) {
     // Budgets start here, when the flush actually runs: an in-flight
     // periodic tick that overran must not eat the final flush's window.
     let deadline = Instant::now() + budget;
@@ -347,9 +426,9 @@ fn flush(tasks: Vec<Task>, budget: Duration, forced_budget: Duration, token: &To
     };
     let mut remaining = tasks.iter().filter(|task| task.finish.is_some()).count();
     for task in tasks {
-        let Some(finish) = task.finish else {
+        if task.finish.is_none() {
             continue;
-        };
+        }
         let now = Instant::now();
         let global = if token.forced() {
             forced_deadline
@@ -370,8 +449,32 @@ fn flush(tasks: Vec<Task>, budget: Duration, forced_budget: Duration, token: &To
         let share = global.saturating_duration_since(now) / slots;
         let task_deadline = now + share;
         let task_abort = || abort() || Instant::now() >= task_deadline;
-        finish(&task_abort);
+        if let Some(finish) = task.finish.as_ref() {
+            let ok = finish(&task_abort);
+            task.status.record(task.name, ok);
+        }
         remaining = remaining.saturating_sub(1);
+    }
+}
+
+/// Write the per-task persistence status sidecar (best-effort, 0600). The
+/// health endpoint stays vault-only: persistence is optional, but a growing
+/// RPO is now visible here and in the escalated log lines.
+fn write_status(path: Option<&std::path::Path>, tasks: &[Task]) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut text = String::new();
+    for task in tasks {
+        text.push_str(&format!(
+            "{}\t{}\t{}\n",
+            task.name, task.status.failures, task.status.last_success_unix
+        ));
+    }
+    if let Err(e) = crate::util::fs::write_atomic(&path.to_string_lossy(), text.as_bytes(), 0o600) {
+        log::err(&format!(
+            "maintenance: cannot write the status sidecar ({e})"
+        ));
     }
 }
 
@@ -402,11 +505,14 @@ mod tests {
                 }
                 saw_stop.store(token.stopping(), Ordering::SeqCst);
                 runs.fetch_add(1, Ordering::SeqCst);
+                true
             }),
             finish: Some(Box::new(move |abort| {
                 assert!(!abort(), "a fresh budget must not abort the final flush");
                 finals.fetch_add(1, Ordering::SeqCst);
+                true
             })),
+            status: TaskStatus::default(),
         }
     }
 
@@ -443,6 +549,23 @@ mod tests {
         );
     }
 
+    /// The reactor's status is fed by the task's bool: consecutive failures
+    /// accumulate, a success clears them, and the last success is stamped.
+    #[test]
+    fn status_tracks_failures_and_resets_on_success() {
+        let mut status = TaskStatus::default();
+        status.record("test", false);
+        assert_eq!(status.failures, 1);
+        assert_eq!(status.last_success_unix, 0);
+        status.record("test", false);
+        assert_eq!(status.failures, 2);
+        status.record("test", true);
+        assert_eq!(status.failures, 0);
+        assert!(status.last_success_unix > 0);
+        status.record("test", false);
+        assert_eq!(status.failures, 1, "a failure after success starts over");
+    }
+
     /// A one-shot task runs at its first delay and is never rescheduled: the
     /// bulk restore must not repeat on every reactor pass.
     #[test]
@@ -456,8 +579,10 @@ mod tests {
             once: true,
             run: Box::new(move |_| {
                 flag.fetch_add(1, Ordering::SeqCst);
+                true
             }),
             finish: None,
+            status: TaskStatus::default(),
         }])
         .expect("reactor starts")
         .expect("one task schedules a reactor");
@@ -483,10 +608,13 @@ mod tests {
             once: false,
             run: Box::new(move |_| {
                 run_flag.fetch_add(1, Ordering::SeqCst);
+                true
             }),
             finish: Some(Box::new(move |_| {
                 finish_flag.fetch_add(1, Ordering::SeqCst);
+                true
             })),
+            status: TaskStatus::default(),
         }])
         .expect("reactor starts")
         .expect("one task schedules a reactor");
@@ -514,7 +642,9 @@ mod tests {
                 while !abort() && Instant::now() < give_up {
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                true
             })),
+            status: TaskStatus::default(),
         };
         let second = Task {
             name: "next",
@@ -525,7 +655,9 @@ mod tests {
             finish: Some(Box::new(move |abort| {
                 assert!(!abort(), "the second task must get its own budget");
                 ran.store(true, Ordering::SeqCst);
+                true
             })),
+            status: TaskStatus::default(),
         };
         Reactor::start(vec![first, second])
             .expect("reactor starts")
@@ -555,7 +687,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 flag.store(abort(), Ordering::SeqCst);
+                true
             })),
+            status: TaskStatus::default(),
         };
         let start = Instant::now();
         Reactor::start(vec![task])
@@ -591,7 +725,9 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 flag.store(start.elapsed().as_millis() as usize, Ordering::SeqCst);
+                true
             })),
+            status: TaskStatus::default(),
         };
         Reactor::start(vec![task])
             .expect("reactor starts")

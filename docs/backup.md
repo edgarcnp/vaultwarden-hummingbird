@@ -114,7 +114,9 @@ carries the latest sessions and devices. Give the orchestrator time to drain;
 `compose.yaml` uses `stop_grace_period: 180s`.
 
 A repeated stop signal shortens the final persist budget to 15 seconds. A
-`SIGKILL` skips the final dump; the previous cycle is still intact.
+stuck flush is abandoned 150 seconds after the drain starts, inside the
+compose grace, so the supervisor exits before the orchestrator's `SIGKILL`. A
+`SIGKILL` still skips the final dump; the previous cycle is intact.
 
 ## Rollback compatibility
 

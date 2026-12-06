@@ -75,7 +75,9 @@ pub fn start_vw(cfg: &Config, tsd: Handle) -> ! {
         // the cadence but still flushes at shutdown.
         tasks.push(Task::sync(sync));
     }
-    let reactor = match Reactor::start(tasks) {
+    let status_path =
+        std::path::Path::new(crate::config::SUPERVISOR_STATE).join(".maintenance-status");
+    let reactor = match Reactor::start_with_status(tasks, Some(status_path)) {
         Ok(reactor) => reactor,
         Err(e) => {
             // Maintenance silently ceasing to exist is worse than refusing

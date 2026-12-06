@@ -167,11 +167,20 @@ The image health check runs `/entrypoint --healthcheck`, which probes the same
 chain without a shell. Compose repeats it every 60 seconds with a 30-second
 start period.
 
+Persistence health is separate. The maintenance reactor writes
+`/state/.maintenance-status` (0600) with each task's consecutive failures and
+last successful run (Unix seconds), and escalates at the first failure, the
+third, and then every tenth. The container health check stays vault-only:
+persistence is optional, but the sidecar and log lines make a growing RPO
+visible instead of silent.
+
 On `SIGTERM`, the supervisor sends `SIGTERM` to the child process groups,
 escalates to `SIGKILL` after 10 seconds, then runs the final dump and state
 push within 120 seconds. A second stop signal shortens that budget to 15
-seconds. A `SIGKILL` from the orchestrator skips the final cycle but leaves the
-previous backup intact.
+seconds. A stuck flush is abandoned 150 seconds after the drain starts, inside
+compose's 180-second grace, so the supervisor exits before the orchestrator's
+`SIGKILL`. That SIGKILL, if it still happens, skips the final cycle but leaves
+the previous backup intact.
 
 ## Troubleshooting
 

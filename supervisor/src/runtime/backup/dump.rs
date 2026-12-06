@@ -34,21 +34,28 @@ use super::unchanged;
 /// successful push persists it. A dump byte-identical to the newest
 /// backup is not re-uploaded (`unchanged`), so a quiet vault mints no
 /// redundant objects.
-pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
+pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) -> bool {
+    let ok = tick_inner(cfg, &abort);
+    // A stop request is a clean no-op, not a persistence failure; the
+    // reactor's status must not escalate a shutdown.
+    if abort() { true } else { ok }
+}
+
+fn tick_inner(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) -> bool {
     if abort() {
-        return;
+        return false;
     }
     match super::check::is_empty(cfg) {
         Ok(true) => {
             log::info("db backup: database is empty; nothing to back up");
-            return;
+            return true;
         }
         Err(e) => {
             log::err(&format!(
                 "db backup: skipped: cannot verify the database is non-empty ({e}); \
                  refusing to back up on a guess — the next tick retries"
             ));
-            return;
+            return false;
         }
         Ok(false) => {}
     }
@@ -59,7 +66,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
                 "db backup: skipped: unusable S3 configuration ({e}); \
                  check the SUPERVISOR_S3_* settings and endpoint"
             ));
-            return;
+            return false;
         }
     };
     let (mut manifest, manifest_loaded) = match load_manifest(&s3, cfg, &abort) {
@@ -72,7 +79,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
                      without knowing the bucket's newest backup — check credentials and \
                      network; the next tick retries"
                 ));
-                return;
+                return false;
             }
         },
         Err(e) => {
@@ -81,7 +88,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
                  without knowing the bucket's history — check credentials and that the \
                  manifest object is readable; the next tick retries"
             ));
-            return;
+            return false;
         }
     };
     // The local lineage: current sidecars hold a generation; a pre-manifest
@@ -98,7 +105,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
              to adopt generation {}, or clear the bucket to start a new generation",
             manifest.latest(),
         ));
-        return;
+        return false;
     }
     let ts = timestamp();
     let staged = format!("{}/{}-{ts}.{}", cfg.staging, cfg.db_label(), cfg.db_ext());
@@ -111,18 +118,18 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
             "db backup: generation space is exhausted; refusing to push — clear the \
              bucket to start a new generation",
         );
-        return;
+        return false;
     };
 
     if !sweep_staging(&cfg.staging) {
-        return;
+        return false;
     }
     if !super::sqlite::dump(&cfg.db_path, &staged, &abort) {
         log::err(
             "db backup: dump failed; nothing was uploaded or deleted, the next tick \
              retries (if it repeats, check free space on /state)",
         );
-        return;
+        return false;
     }
     // Owner-only before the staged dump leaves the volume: a dump that
     // could not be restricted must not be pushed (or retained).
@@ -132,7 +139,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
              the next tick retries"
         ));
         let _ = std::fs::remove_file(&staged);
-        return;
+        return false;
     }
     let size = match std::fs::symlink_metadata(&staged) {
         Ok(meta) => meta.len(),
@@ -142,7 +149,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
                  the next tick retries"
             ));
             let _ = std::fs::remove_file(&staged);
-            return;
+            return false;
         }
     };
     // The restore path refuses a dump above this cap; uploading one would
@@ -153,7 +160,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
              restore cap; not uploaded"
         ));
         let _ = std::fs::remove_file(&staged);
-        return;
+        return false;
     }
     // Skip a redundant upload only while this lineage still owns the
     // newest generation, the bytes are unchanged, and the manifest's
@@ -166,7 +173,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
              tick retries",
         );
         let _ = std::fs::remove_file(&staged);
-        return;
+        return false;
     };
     let repeat = unchanged::is_repeat(&cfg.state_dir, &sidecar, &fingerprint);
     if upload_is_redundant(known, manifest.latest(), repeat)
@@ -174,7 +181,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
     {
         let _ = std::fs::remove_file(&staged);
         log::info("db backup: dump is identical to the newest backup; upload skipped");
-        return;
+        return false;
     }
     let key = format!("{}{name}", cfg.prefix());
     if let Err(e) = s3.put(&key, &staged, &abort) {
@@ -183,7 +190,7 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
              retries (if it repeats, check the bucket credentials and network)"
         ));
         let _ = std::fs::remove_file(&staged);
-        return;
+        return false;
     }
     manifest.push(Entry {
         generation,
@@ -220,8 +227,10 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
                      and prune ignore it"
                 ));
             }
+            return false;
         }
     }
+    true
 }
 
 /// The dump's bare object name (`sqlite-<timestamp>.sqlite3`).
