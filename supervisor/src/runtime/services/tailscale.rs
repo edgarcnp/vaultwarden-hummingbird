@@ -19,7 +19,7 @@ use crate::util::{StagedFile, log};
 /// tailscaled's dedicated identity: it owns the state tree and the LocalAPI
 /// socket, and is a member of the `tailscale` group (which the supervisor
 /// joins for its own access).
-const TAILSCALED_CREDS: Credentials = Credentials {
+pub(crate) const TAILSCALED_CREDS: Credentials = Credentials {
     uid: TAILSCALED_UID,
     gid: TAILSCALE_GID,
     groups: &TAILSCALED_GROUPS,

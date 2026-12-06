@@ -11,7 +11,9 @@
 //! model is documented at `runtime::process::watch`: children run in their
 //! own process groups; a stop request
 //! (SIGTERM/SIGINT/SIGHUP/SIGQUIT) is observed by the main thread, which
-//! drives TERM -> KILL escalation.
+//! drives TERM -> KILL escalation. Only the exact documented one-shot
+//! modes are accepted: an unknown or extra argument exits 2 instead of
+//! falling through to a full supervisor boot.
 
 mod boot;
 mod config;
@@ -19,10 +21,8 @@ mod runtime;
 mod s3;
 mod util;
 
-use config::{
-    Config, SUPERVISOR_UID, TAILSCALE_GID, TAILSCALED_GROUPS, TAILSCALED_UID, VAULT_GID, VAULT_UID,
-};
-use nix::sys::stat::{Mode, umask};
+use config::{Config, SUPERVISOR_UID, TAILSCALED_UID, VAULT_UID};
+use nix::sys::stat::{Mode as UmaskMode, umask};
 use runtime::gate_healthcheck;
 use util::log;
 
@@ -48,15 +48,7 @@ fn security_probe() -> ! {
         .args(["--security-probe-child"])
         .arg(VAULT_UID.to_string())
         .arg(SUPERVISOR_UID.to_string());
-    let vault_ok = run(runtime::spawn_as(
-        &mut vault,
-        runtime::Credentials {
-            uid: VAULT_UID,
-            gid: VAULT_GID,
-            groups: &[],
-            umask: 0o007,
-        },
-    ));
+    let vault_ok = run(runtime::spawn_as(&mut vault, runtime::VAULT_CREDENTIALS));
 
     // 2. A same-uid child (tailscaled/tailscale CLI) must not be able to
     //    change uid either; it inherits the supervisor's capabilities if
@@ -87,15 +79,7 @@ fn security_probe() -> ! {
             data_secret,
             write_path,
         ]);
-        run(runtime::spawn_as(
-            &mut probe,
-            runtime::Credentials {
-                uid: TAILSCALED_UID,
-                gid: TAILSCALE_GID,
-                groups: &TAILSCALED_GROUPS,
-                umask: 0o007,
-            },
-        ))
+        run(runtime::spawn_as(&mut probe, runtime::TAILSCALED_CREDS))
     };
     let _ = std::fs::remove_file(state_secret);
     let _ = std::fs::remove_file(data_secret);
@@ -214,49 +198,200 @@ fn healthcheck() -> ! {
     std::process::exit(if healthy { 0 } else { 1 });
 }
 
+/// The exact invocation modes of the entrypoint. Anything else is refused
+/// with exit 2: a typo in the health-check command must never start a full
+/// supervisor in the health-check process.
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    /// Normal container start.
+    Boot,
+    /// One-shot gate/vault health probe.
+    Healthcheck,
+    /// One-shot capability/isolation regression test (image smoke).
+    SecurityProbe,
+    /// Child side of [`Mode::SecurityProbe`].
+    SecurityProbeChild {
+        /// UID the child must already run as.
+        current: u32,
+        /// UID the child must be unable to switch to.
+        target: u32,
+    },
+    /// Child side of the tailscaled boundary probe.
+    TailscaledProbeChild {
+        /// A supervisor-only secret path.
+        state: String,
+        /// A vault-volume secret path.
+        data: String,
+        /// A path inside tailscaled's own writable tree.
+        write: String,
+    },
+}
+
+/// The accepted command line, for the refusal message.
+const USAGE: &str = "usage: entrypoint [--healthcheck] | --security-probe | \
+--security-probe-child <current-uid> <target-uid> | \
+--tailscaled-probe-child <state-secret> <data-secret> <write-path>";
+
+/// The next argument as UTF-8 text, or a refusal naming `mode`.
+fn next_text(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    mode: &str,
+) -> Result<String, String> {
+    let Some(value) = args.next() else {
+        return Err(format!("{mode} is missing an argument"));
+    };
+    value
+        .into_string()
+        .map_err(|_| format!("{mode} arguments must be valid UTF-8"))
+}
+
+/// The next argument as a UID.
+fn next_uid(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    mode: &str,
+) -> Result<u32, String> {
+    let text = next_text(args, mode)?;
+    text.parse::<u32>()
+        .map_err(|_| format!("{mode} wants a numeric uid, not '{text}'"))
+}
+
+/// Refuse any argument after the ones `mode` consumes.
+fn no_more(args: &mut impl Iterator<Item = std::ffi::OsString>, mode: &str) -> Result<(), String> {
+    match args.next() {
+        Some(extra) => Err(format!(
+            "unexpected argument '{}' after {mode}; {USAGE}",
+            log::sanitize(&extra.to_string_lossy())
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Parse argv (without the program name) into one exact [`Mode`].
+fn parse_args(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<Mode, String> {
+    let Some(first) = args.next() else {
+        return Ok(Mode::Boot);
+    };
+    let Some(first) = first.to_str().map(str::to_string) else {
+        return Err(format!("arguments must be valid UTF-8; {USAGE}"));
+    };
+    match first.as_str() {
+        "--healthcheck" => {
+            no_more(args, &first)?;
+            Ok(Mode::Healthcheck)
+        }
+        "--security-probe" => {
+            no_more(args, &first)?;
+            Ok(Mode::SecurityProbe)
+        }
+        "--security-probe-child" => {
+            let current = next_uid(args, &first)?;
+            let target = next_uid(args, &first)?;
+            no_more(args, &first)?;
+            Ok(Mode::SecurityProbeChild { current, target })
+        }
+        "--tailscaled-probe-child" => {
+            let state = next_text(args, &first)?;
+            let data = next_text(args, &first)?;
+            let write = next_text(args, &first)?;
+            no_more(args, &first)?;
+            Ok(Mode::TailscaledProbeChild { state, data, write })
+        }
+        other => Err(format!(
+            "unknown argument '{}'; {USAGE}",
+            log::sanitize(other)
+        )),
+    }
+}
+
 /// Runs the supervisor, or one of the one-shot probe and health-check modes.
 fn main() {
     // Everything the supervisor creates under /data is shared with the
     // vault through the data group (the vault runs a different UID). 0o007
     // makes new files 0660 and directories 0770; explicit modes still
     // override this (state sidecars are 0600, staging is 0700).
-    umask(Mode::from_bits_truncate(0o007));
+    umask(UmaskMode::from_bits_truncate(0o007));
 
     let mut args = std::env::args_os();
     let _program = args.next();
-    let mode = args.next();
-    let mode = mode.as_deref();
-    if mode == Some(std::ffi::OsStr::new("--security-probe")) {
-        security_probe();
-    }
-    if mode == Some(std::ffi::OsStr::new("--tailscaled-probe-child")) {
-        let next = |value: Option<std::ffi::OsString>| {
-            value.and_then(|value| value.to_str().map(str::to_string))
-        };
-        let state = next(args.next());
-        let data = next(args.next());
-        let write = next(args.next());
-        let (Some(state), Some(data), Some(write)) = (state, data, write) else {
-            log::err("tailscaled probe: child wants <state-secret> <data-secret> <write-path>");
+    let mode = match parse_args(&mut args) {
+        Ok(mode) => mode,
+        Err(e) => {
+            log::err(&format!("{e}; refusing to start"));
             std::process::exit(2);
-        };
-        tailscaled_probe_child(&state, &data, &write);
+        }
+    };
+    match mode {
+        Mode::Boot => boot::run(),
+        Mode::Healthcheck => healthcheck(),
+        Mode::SecurityProbe => security_probe(),
+        Mode::SecurityProbeChild { current, target } => security_probe_child(current, target),
+        Mode::TailscaledProbeChild { state, data, write } => {
+            tailscaled_probe_child(&state, &data, &write)
+        }
     }
-    if mode == Some(std::ffi::OsStr::new("--security-probe-child")) {
-        let parse = |value: Option<std::ffi::OsString>| {
-            value.and_then(|value| value.to_str().and_then(|value| value.parse::<u32>().ok()))
-        };
-        let current = parse(args.next());
-        let target = parse(args.next());
-        let (Some(current), Some(target)) = (current, target) else {
-            log::err("isolation probe: child wants <current-uid> <target-uid>");
-            std::process::exit(2);
-        };
-        security_probe_child(current, target);
-    }
-    if mode == Some(std::ffi::OsStr::new("--healthcheck")) {
-        healthcheck();
+}
+
+#[cfg(test)]
+mod tests {
+    //! The entrypoint accepts exactly the documented modes; anything else
+    //! is refused instead of falling through to a full boot.
+
+    use std::ffi::OsString;
+
+    use super::{Mode, parse_args};
+
+    /// Parse a slice of string arguments (without argv[0]).
+    fn parse(args: &[&str]) -> Result<Mode, String> {
+        let mut args = args.iter().map(OsString::from);
+        parse_args(&mut args)
     }
 
-    boot::run()
+    #[test]
+    fn no_arguments_boots_the_supervisor() {
+        assert_eq!(parse(&[]), Ok(Mode::Boot));
+    }
+
+    #[test]
+    fn the_documented_modes_parse() {
+        assert_eq!(parse(&["--healthcheck"]), Ok(Mode::Healthcheck));
+        assert_eq!(parse(&["--security-probe"]), Ok(Mode::SecurityProbe));
+        assert_eq!(
+            parse(&["--security-probe-child", "65533", "65532"]),
+            Ok(Mode::SecurityProbeChild {
+                current: 65533,
+                target: 65532
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "--tailscaled-probe-child",
+                "/state/secret",
+                "/data/secret",
+                "/state/tailscale/write"
+            ]),
+            Ok(Mode::TailscaledProbeChild {
+                state: "/state/secret".into(),
+                data: "/data/secret".into(),
+                write: "/state/tailscale/write".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_or_extra_arguments_refuse_the_start() {
+        for args in [
+            &["--healthcheck", "extra"][..],
+            &["--security-probe", "extra"][..],
+            &["--healthchek"][..],
+            &["boot"][..],
+            &["--security-probe-child", "65533"][..],
+            &["--security-probe-child", "not-a-uid", "65532"][..],
+            &["--tailscaled-probe-child", "/state", "/data"][..],
+        ] {
+            assert!(
+                parse(args).is_err(),
+                "{args:?} must be refused as an unknown/malformed mode"
+            );
+        }
+    }
 }

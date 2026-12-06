@@ -32,5 +32,6 @@ pub use process::{
     run_bounded, run_bounded_capture, shutdown, signal_child, spawn, spawn_as, spawn_as_with_caps,
     start_vw, stopping, take_stop,
 };
+pub(crate) use services::{TAILSCALED_CREDS, VAULT_CREDENTIALS};
 pub use services::{run_vaultwarden, spawn_tailscaled, tailscale_serve, tailscale_up};
 pub use sync::{restore_state, sync_state};
