@@ -218,11 +218,16 @@ else
   FAIL=$((FAIL + 1))
 fi
 
-# 12. The supervisor-spawned children must not retain the container
+# 12. Probe modes are not entrypoint modes: the production binary must refuse
+#     them instead of mutating /state or /data from a `docker exec`.
+run probe-not-in-entrypoint 2 "unknown argument '--security-probe'" -- \
+  "$IMAGE" --security-probe
+
+# 13. The supervisor-spawned children must not retain the container
 #     capabilities. This is the regression test for the vault's capability
 #     drop: without it the vault can setuid back to 65532 and read /state.
 run security-isolation 0 "isolation probe: ok" -- \
-  "${CAPS[@]}" "$IMAGE" --security-probe
+  "${CAPS[@]}" --entrypoint /usr/local/bin/supervisor-probe "$IMAGE" --security-probe
 
 echo
 echo "== summary: $PASS passed, $FAIL failed =="

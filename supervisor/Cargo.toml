@@ -21,6 +21,18 @@ signal-hook = { version = "0.4.6", default-features = false }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 url = "2.5.9"
 
+[lib]
+name = "supervisor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "supervisor"
+path = "src/main.rs"
+
+[[bin]]
+name = "supervisor-probe"
+path = "src/bin/supervisor-probe.rs"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

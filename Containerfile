@@ -101,7 +101,9 @@ COPY supervisor/src ./src
 RUN case "${TARGETARCH:-$(uname -m)}" in \
         amd64|x86_64) export RUSTFLAGS="-Ctarget-cpu=x86-64-v2" ;; \
     esac \
- && cargo build --release --locked && cp target/release/supervisor /out-supervisor
+ && cargo build --release --locked \
+ && cp target/release/supervisor /out-supervisor \
+ && cp target/release/supervisor-probe /out-supervisor-probe
 
 # STAGE 3 — VAULTWARDEN: built from source, SQLite-only
 # Maintenance note: keep comments outside RUN chains — a '#' after '\'
@@ -158,6 +160,7 @@ LABEL org.opencontainers.image.title="vaultwarden-hummingbird" \
 COPY --from=vw-build /usr/share/zoneinfo /usr/share/zoneinfo
 
 COPY --from=supervisor /out-supervisor /entrypoint
+COPY --from=supervisor /out-supervisor-probe /usr/local/bin/supervisor-probe
 COPY --from=fetch /out/tailscale /usr/local/bin/tailscale
 COPY --from=fetch /out/tailscaled /usr/local/bin/tailscaled
 COPY --from=vw-build /out-vaultwarden /vaultwarden
