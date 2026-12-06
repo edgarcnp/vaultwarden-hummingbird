@@ -18,6 +18,10 @@ tombstone, repair, and hash-cache sidecars are keyed by the bucket, prefix, and
 endpoint, so pointing the same `/state` volume at a different bucket starts
 clean instead of inheriting another bucket's deletion timers or hashes.
 
+Files ending in `.vw-part` are the supervisor's in-flight download names. They
+are never synced, and leftovers are removed at boot; do not name vault content
+with that suffix.
+
 Configure it with `SUPERVISOR_S3_*`; see
 [configuration](configuration.md#s3-state-sync).
 
