@@ -344,6 +344,42 @@ fn a_no_manifest_pull_restores_a_newer_legacy_key() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The uncovered set must include exactly the content-addressed paths whose
+/// newest version cannot be ordered; a sole version or a unique maximum is
+/// still usable.
+#[test]
+fn classify_listing_marks_only_unorderable_groups() {
+    let sha = |c: char| c.to_string().repeat(64);
+    let item = |rel: &str, sha: &str, stamp: &str| Listed {
+        key: format!("objects/{rel}/{sha}"),
+        size: 1,
+        last_modified: stamp.into(),
+    };
+    let cfg = sync_cfg("http://127.0.0.1:1");
+    let view = classify_listing(
+        &[
+            item("one", &sha('a'), ""),
+            item("unique", &sha('b'), "2026-01-01T00:00:00Z"),
+            item("unique", &sha('c'), "2026-02-01T00:00:00Z"),
+            item("oldtie", &sha('d'), "2026-01-01T00:00:00Z"),
+            item("oldtie", &sha('e'), "2026-01-01T00:00:00Z"),
+            item("oldtie", &sha('f'), "2026-02-01T00:00:00Z"),
+            item("tied", &sha('1'), "2026-01-01T00:00:00Z"),
+            item("tied", &sha('2'), "2026-01-01T00:00:00Z"),
+            item("bad", &sha('3'), "2026-01-01T00:00:00Z"),
+            item("bad", &sha('4'), "not-a-time"),
+        ],
+        &cfg,
+        &|| false,
+        |_| true,
+    )
+    .expect("classification does not abort");
+    assert!(view.objects.contains_key("one"));
+    assert!(view.objects.contains_key("unique"));
+    assert!(view.objects.contains_key("oldtie"));
+    assert_eq!(view.unordered, vec!["bad".to_string(), "tied".to_string()]);
+}
+
 #[test]
 fn object_keys_split_back_into_rel_and_sha() {
     let sha = "ab".repeat(32);

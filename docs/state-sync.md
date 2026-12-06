@@ -51,9 +51,10 @@ is missing or unreadable, a push rebuilds it only after proving the listing is
 covered by local content: content-addressed objects by SHA-256, legacy path
 keys by size. When the versions can be ordered, only the newest one is
 required; an older object or legacy key is a fallback. A path whose newest
-content-addressed version is ambiguous or unparseable blocks the rebuild
-until it is resolved. A rebuild is also deferred while an incomplete-restore
-block is recorded, so a blocked path cannot be omitted from the new manifest.
+content-addressed version is ambiguous, or whose multi-version stamps cannot
+be ordered, blocks the rebuild until it is resolved; a sole version needs no
+ordering. A rebuild is also deferred while an incomplete-restore block is
+recorded, so a blocked path cannot be omitted from the new manifest.
 
 Objects are immutable by construction. A changed file gets a new key, so an
 interrupted push can never overwrite the copy the previous manifest names.
@@ -137,12 +138,14 @@ objects unreferenced and retries after a complete restore.
 
 If a push refuses because coverage cannot be proven, the log names the
 uncovered paths. Removing a stale local copy and rebooting restores the newest
-source for that path, whichever layout holds it. A legacy key newer than the
-newest content-addressed object is the current source and is checked by size;
-delete or reconcile it if it is the stale copy. When the layouts share an
-instant or a stamp cannot be ordered, a rebuild requires both the object hash
-and the legacy size. A legacy key is trusted by size only, so bytes that
-differ from the local copy are a manual recovery.
+source for that path, whichever layout holds it. An ambiguous content group
+is not resolved by removing the local copy: remove or repair one of the
+bucket versions first. A legacy key newer than the newest content-addressed
+object is the current source and is checked by size; delete or reconcile it
+if it is the stale copy. When the layouts share an instant or a stamp cannot
+be ordered, a rebuild requires both the object hash and the legacy size. A
+legacy key is trusted by size only, so bytes that differ from the local copy
+are a manual recovery.
 
 ## Limits
 
