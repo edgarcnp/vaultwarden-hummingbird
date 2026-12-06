@@ -27,8 +27,8 @@
 use crate::config::{AUTH_TIMEOUT, Config, DAEMON_WAIT, EarlyConfig, SERVE_TIMEOUT};
 use crate::runtime::{
     Handle, RestoreOutcome, adopt_lineage, install_signal_handlers, join_tailscale_group,
-    migrate_layout, restore_if_empty, restore_state, shutdown, spawn_tailscaled, start_vw,
-    stopping, sync_state, tailscale_serve, tailscale_up, take_stop,
+    prepare_state, restore_if_empty, restore_state, shutdown, spawn_tailscaled, start_vw, stopping,
+    sync_state, tailscale_serve, tailscale_up, take_stop,
 };
 use crate::util::{log, net};
 
@@ -260,8 +260,8 @@ pub fn run() -> ! {
         log::err("cannot register stop signals; refusing to run without graceful shutdown");
         std::process::exit(1);
     }
-    // Join the tailscale group before the layout migration (it sets the
-    // group on /state/tailscale) and before config resolution. Without the
+    // Join the tailscale group before preparing the state volume (it sets
+    // the group on /state/tailscale) and before config resolution. Without the
     // group the supervisor cannot restore the identity or reach the
     // LocalAPI socket; a failure is a failed boot. Single-uid mode has no
     // CAP_SETGID, so it runs every child as PID 1 instead and skips the
@@ -292,9 +292,8 @@ pub fn run() -> ! {
         );
     }
     // Before config resolution: the identity gate reads the state file,
-    // and the vault must never start while old-layout secrets still sit on
-    // its volume.
-    if !migrate_layout(early.single_uid) {
+    // and tailscaled needs its state tree and the state link.
+    if !prepare_state(early.single_uid) {
         std::process::exit(1);
     }
     let Some(cfg) = Config::from_env_with(early) else {

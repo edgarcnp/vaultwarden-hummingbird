@@ -88,7 +88,7 @@ supervisor/src/
     ├── gate/      the public /alive gate
     ├── backup/    SQLite dump/restore to S3
     ├── sync/      pull, push, tombstones, GC, cache
-    └── migrate.rs one-time old-layout move
+    └── state_dir.rs state-volume modes and the state link
 ```
 
 ## House rules

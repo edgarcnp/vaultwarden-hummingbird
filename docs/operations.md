@@ -109,46 +109,15 @@ On Render:
 3. Start the new image with the same `/data` and `/state` volumes.
 4. Check `/alive` and the logs.
 
-The first boot of a newer image may migrate the `/data` layout into `/state`.
-The migration is one-time and idempotent. A failed copy leaves the source in
-place and refuses the boot.
+All retained images (the three newest tags) use the current `/data` + `/state`
+layout. There is no on-boot layout migration; volumes created before v1.2 are
+not supported.
 
 Pin a version tag for production. The registry keeps the three newest releases
 plus `:latest`; older tags are pruned after each release.
 
-### Coming from the single-volume layout
-
-The older layout kept the Tailscale identity and sync sidecars on `/data` and
-mounted `.env` anywhere. Update the deployment:
-
-- add a persistent `/state` volume;
-- move `.env` to `/state/.env` (a dotenv file elsewhere is refused);
-- add `SETUID`, `SETGID`, `KILL`, and `DAC_READ_SEARCH` after `cap_drop: ALL`;
-- move a custom `TAILSCALE_STATE_FILE` to a direct child of
-  `/state/tailscale-state`, and a custom `TAILSCALE_SOCKET` under
-  `/state/tailscale`. A legacy state file that is a direct child of
-  `/state/tailscale` is mapped onto the link.
-
-On first boot the supervisor:
-
-- moves `tailscaled.state`, `certs/`, and the backup lineage from `/data` to
-  `/state`;
-- moves the identity and certificates into `/state/tailscale`;
-- creates the `tailscale-state` link;
-- makes the vault's existing files group-accessible.
-
-Old-layout identity and certificate files must be owned by uid `65532`. A
-foreign-owned file is refused rather than adopted. Bucket key names do not
-change, so an existing state-sync bucket restores into either layout.
-
 ### Rolling back
 
-- An image from before the uid split expects the identity at the old paths.
-  Move `/state/tailscale/tailscaled.state` and `/state/tailscale/certs/` back
-  to `/state` first. That image does not understand the v3 layout or the link.
-- Do not roll back to the first dedicated-uid image (before the state-link
-  fix). It cannot change the state directory's mode and runs tailscaled with an
-  in-memory store. Keep this image, or roll back past the uid split.
 - A database backup manifest written as `v2` cannot be read by a `v1`-era
   supervisor. Keep the image and manifest generation matched, or restore by
   hand. See [backups](backup.md#rollback-compatibility).

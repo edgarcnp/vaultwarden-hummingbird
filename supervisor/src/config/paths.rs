@@ -82,9 +82,9 @@ pub(crate) fn state_rel<'a>(root: &Path, value: &'a str) -> Option<&'a str> {
 
 /// Names the supervisor already owns on the state volume, or in the bucket
 /// namespace. A custom identity file must not shadow one: the cache,
-/// repair, missing and lineage sidecars, the migration marker, the backup
-/// staging/prefix, the content-addressed object namespace, and the durable
-/// vault keys.
+/// repair, missing and lineage sidecars, the state-volume dot namespace, the
+/// backup staging/prefix, the content-addressed object namespace, and the
+/// durable vault keys.
 pub(crate) fn reserved_state_name(rel: &str) -> bool {
     if rel.is_empty() || rel.trim() != rel || rel.contains('/') || rel.chars().any(char::is_control)
     {

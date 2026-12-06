@@ -117,7 +117,7 @@ and Sends; scheduled backups keep the SQLite database. See
 Pull the new image and recreate the container with the same volumes. Pin a
 version tag for stability; the registry keeps the three newest releases plus
 `:latest`. See [operations](docs/operations.md#upgrading) for the exact steps,
-rollback rules, and the one-time layout migration.
+and rollback rules.
 
 ## If something is wrong
 

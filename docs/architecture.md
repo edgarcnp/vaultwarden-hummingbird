@@ -104,8 +104,8 @@ paths.
 ## Boot sequence
 
 Before the phase table, the supervisor installs signal handlers, joins the
-`tailscale` group (skipped in single-uid mode), and migrates an old `/data`
-layout. Config resolution follows, then these phases:
+`tailscale` group (skipped in single-uid mode), and prepares the state volume
+and its `tailscale-state` link. Config resolution follows, then these phases:
 
 | Phase | Purpose | On stop | On failure |
 | --- | --- | --- | --- |

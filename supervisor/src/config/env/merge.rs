@@ -103,8 +103,8 @@ pub struct Config {
     pub vw_env: Vec<(String, String)>,
 }
 
-/// Boot-affecting flags resolved before the group join and layout
-/// migration. Read from the process environment only: the dotenv file is
+/// Boot-affecting flags resolved before the group join and state-volume
+/// preparation. Read from the process environment only: the dotenv file is
 /// not parsed yet, so a file value could never take effect.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EarlyConfig {
