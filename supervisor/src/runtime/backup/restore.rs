@@ -28,10 +28,26 @@ struct Candidate {
     key: String,
     /// Listed size; a download of any other size is refused.
     size: u64,
-    /// Manifest generation to record as lineage; `None` for a listing entry.
-    generation: Option<u64>,
     /// Manifest hash to verify; `None` when the entry predates v2.
     sha256: Option<String>,
+}
+
+/// The bucket's continuity point as observed before the fallback started:
+/// its newest generation, or the newest legacy name. A successful import
+/// records this, not the older candidate it may have fallen back to.
+enum Continuity {
+    /// The manifest's newest generation.
+    Generation(u64),
+    /// The newest name in a pre-manifest bucket listing.
+    Name(String),
+}
+
+/// Candidate objects and the continuity point they belong to.
+struct RestoreCandidates {
+    /// Newest first.
+    candidates: Vec<Candidate>,
+    /// `None` only when the bucket holds no restorable object.
+    continuity: Option<Continuity>,
 }
 
 /// What the boot-time restore decided.
@@ -101,7 +117,10 @@ fn restore_if_empty_with_budget(
             return RestoreOutcome::Failed;
         }
     };
-    let candidates = match candidates(&s3, cfg, &abort) {
+    let RestoreCandidates {
+        candidates,
+        continuity,
+    } = match candidates(&s3, cfg, &abort) {
         Ok(candidates) => candidates,
         Err(e) => {
             if stop() {
@@ -147,6 +166,19 @@ fn restore_if_empty_with_budget(
         ));
         match restore_object(&s3, cfg, &candidate, &abort) {
             Attempt::Imported => {
+                // Record the bucket's continuity point, not the generation
+                // of the candidate that happened to be usable. Falling back
+                // to an older dump must not put this lineage "behind" the
+                // bucket and jam every later push.
+                match &continuity {
+                    Some(Continuity::Generation(generation)) => {
+                        lineage::write(&cfg.state_dir, &cfg.sidecar_key(), *generation);
+                    }
+                    Some(Continuity::Name(name)) => {
+                        lineage::write_name(&cfg.state_dir, &cfg.sidecar_key(), name);
+                    }
+                    None => {}
+                }
                 log::info("db restore: done");
                 return RestoreOutcome::Ready;
             }
@@ -191,21 +223,23 @@ fn candidates(
     s3: &Client,
     cfg: &DbBackupConfig,
     abort: &impl Fn() -> bool,
-) -> anyhow::Result<Vec<Candidate>> {
+) -> anyhow::Result<RestoreCandidates> {
     match load_manifest(s3, cfg, abort) {
         // A manifest, even an empty one, is authoritative: only its
         // entries are restorable candidates. An absent manifest is the
         // legacy layout; an unreadable one falls back to the listing as
         // recovery, with the integrity check still deciding.
-        Ok(Some(manifest)) => Ok(manifest
-            .newest_first()
-            .map(|entry| Candidate {
-                key: format!("{}{}", cfg.prefix(), entry.name),
-                size: entry.size,
-                generation: Some(entry.generation),
-                sha256: entry.sha256.clone(),
-            })
-            .collect()),
+        Ok(Some(manifest)) => Ok(RestoreCandidates {
+            continuity: (!manifest.is_empty()).then(|| Continuity::Generation(manifest.latest())),
+            candidates: manifest
+                .newest_first()
+                .map(|entry| Candidate {
+                    key: format!("{}{}", cfg.prefix(), entry.name),
+                    size: entry.size,
+                    sha256: entry.sha256.clone(),
+                })
+                .collect(),
+        }),
         Ok(None) => legacy_candidates(s3, cfg, abort),
         Err(e) => {
             log::err(&format!(
@@ -224,18 +258,24 @@ fn legacy_candidates(
     s3: &Client,
     cfg: &DbBackupConfig,
     abort: &impl Fn() -> bool,
-) -> anyhow::Result<Vec<Candidate>> {
+) -> anyhow::Result<RestoreCandidates> {
     let listed = list_objects(s3, cfg, abort)?;
-    Ok(listed
-        .into_iter()
-        .rev()
-        .map(|(name, size)| Candidate {
-            key: format!("{}{name}", cfg.prefix()),
-            size,
-            generation: None,
-            sha256: None,
-        })
-        .collect())
+    // The listing sorts ascending, so its last entry is the newest name.
+    let continuity = listed
+        .last()
+        .map(|(name, _)| Continuity::Name(name.clone()));
+    Ok(RestoreCandidates {
+        candidates: listed
+            .into_iter()
+            .rev()
+            .map(|(name, size)| Candidate {
+                key: format!("{}{name}", cfg.prefix()),
+                size,
+                sha256: None,
+            })
+            .collect(),
+        continuity,
+    })
 }
 
 /// Boot-time lineage adoption (`SUPERVISOR_DB_BACKUP_ADOPT=true`): the
@@ -346,16 +386,7 @@ fn restore_object(
     let imported = super::sqlite::import(&staged, &cfg.db_path, abort);
     let _ = std::fs::remove_file(&staged);
     match imported {
-        Ok(()) => {
-            match candidate.generation {
-                Some(generation) => lineage::write(&cfg.state_dir, &cfg.sidecar_key(), generation),
-                None => {
-                    let name = candidate.key.rsplit('/').next().unwrap_or(&candidate.key);
-                    lineage::write_name(&cfg.state_dir, &cfg.sidecar_key(), name);
-                }
-            }
-            Attempt::Imported
-        }
+        Ok(()) => Attempt::Imported,
         Err(super::sqlite::ImportError::Invalid) => Attempt::Invalid,
         Err(super::sqlite::ImportError::Local) => Attempt::Failed,
         Err(super::sqlite::ImportError::Aborted) => Attempt::Aborted,
@@ -658,6 +689,16 @@ mod tests {
             .query_row("SELECT v FROM restored LIMIT 1", [], |row| row.get(0))
             .unwrap();
         assert_eq!(value, "new");
+        // The fallback imported generation 1, but the bucket's continuity
+        // point is generation 2. Recording the older generation would make
+        // every later push refuse as "behind the bucket".
+        assert!(
+            matches!(
+                lineage::read(&cfg.state_dir, &cfg.sidecar_key()),
+                Some(lineage::Known::Generation(2))
+            ),
+            "a fallback restore records the bucket's latest generation, not the imported one"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

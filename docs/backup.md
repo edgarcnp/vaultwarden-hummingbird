@@ -80,7 +80,9 @@ only into a database it can prove is empty. It never overwrites existing data.
 - Candidates are tried newest generation first.
 - A `v2` candidate is verified against its SHA-256 and size before import; `v1`
   and legacy entries are size-checked only.
-- A damaged or missing candidate falls back to the next older one.
+- A damaged or missing candidate falls back to the next older one. The
+  lineage then records the bucket's newest generation, not the older imported
+  one, so later pushes are not refused as behind the bucket.
 - If the database is unreadable, the bucket cannot be listed, or the transport
   fails, the boot is refused rather than guessed. An explicitly requested
   restore never boots fresh behind the operator's back, and an unusable S3
