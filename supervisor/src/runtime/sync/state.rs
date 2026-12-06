@@ -193,7 +193,7 @@ struct Version {
     sha256: String,
     /// Listed object size in bytes.
     size: u64,
-    /// Provider timestamp, used only to order versions.
+    /// Provider RFC3339 timestamp, parsed before ordering versions.
     last_modified: String,
 }
 
@@ -210,22 +210,25 @@ fn choose_newest(versions: impl Iterator<Item = (String, Version)>) -> BTreeMap<
             chosen.insert(rel, versions.remove(0));
             continue;
         }
-        let mut stamps: Vec<&str> = versions
-            .iter()
-            .map(|version| version.last_modified.as_str())
-            .collect();
-        if stamps.iter().any(|stamp| stamp.is_empty()) {
+        let mut parsed: Vec<(jiff::Timestamp, Version)> = Vec::with_capacity(versions.len());
+        let mut ordered = true;
+        for version in versions {
+            match version.last_modified.parse::<jiff::Timestamp>() {
+                Ok(stamp) => parsed.push((stamp, version)),
+                Err(_) => {
+                    ordered = false;
+                    break;
+                }
+            }
+        }
+        if !ordered {
             continue;
         }
-        stamps.sort_unstable();
-        if stamps.windows(2).any(|pair| pair[0] == pair[1]) {
+        parsed.sort_by_key(|(stamp, _)| *stamp);
+        if parsed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             continue;
         }
-        let newest = stamps.last().expect("non-empty").to_string();
-        let version = versions
-            .into_iter()
-            .find(|version| version.last_modified == newest)
-            .expect("newest found");
+        let (_, version) = parsed.pop().expect("non-empty");
         chosen.insert(rel, version);
     }
     chosen

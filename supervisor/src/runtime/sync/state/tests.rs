@@ -290,6 +290,50 @@ fn choose_newest_orders_versions_and_skips_ambiguity() {
     }
 }
 
+/// Provider `LastModified` values are RFC3339 instants, not sortable text:
+/// an offset can put a later instant behind an earlier-looking string. Parse
+/// them before ordering; an unparseable stamp is ambiguous, not "newest".
+#[test]
+fn choose_newest_orders_parsed_instants_not_strings() {
+    let version = |sha: &str, last_modified: &str| Version {
+        sha256: sha.into(),
+        size: 1,
+        last_modified: last_modified.into(),
+    };
+    // 2026-01-02T01:30:00Z is newer than 2026-01-02T00:30:00Z, but its
+    // string sorts first.
+    let chosen = choose_newest(
+        [
+            ("a".to_string(), version("new", "2026-01-01T23:30:00-02:00")),
+            ("a".to_string(), version("old", "2026-01-02T00:30:00Z")),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(chosen.get("a").unwrap().sha256, "new");
+    // The same instant written with another offset is still ambiguous.
+    let chosen = choose_newest(
+        [
+            ("a".to_string(), version("utc", "2026-01-01T00:00:00Z")),
+            (
+                "a".to_string(),
+                version("offset", "2025-12-31T19:00:00-05:00"),
+            ),
+        ]
+        .into_iter(),
+    );
+    assert!(!chosen.contains_key("a"), "equal instants must be skipped");
+    // A malformed timestamp cannot order the versions: leave the file for a
+    // later pass instead of choosing the unparseable one.
+    let chosen = choose_newest(
+        [
+            ("a".to_string(), version("bad", "not-a-time")),
+            ("a".to_string(), version("good", "2026-01-01T00:00:00Z")),
+        ]
+        .into_iter(),
+    );
+    assert!(!chosen.contains_key("a"), "unparseable must be skipped");
+}
+
 #[test]
 fn repair_list_round_trips_and_removes_empties() {
     let root = std::env::temp_dir().join(format!("vw-sup-rep-{}", std::process::id()));
