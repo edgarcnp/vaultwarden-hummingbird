@@ -274,7 +274,7 @@ impl Reactor {
         Self::start_with_status(tasks, None)
     }
 
-    /// [`Self::start`] with an optional 0600 status sidecar. The watch loop
+    /// `start` with an optional 0600 status sidecar. The watch loop
     /// passes `/state/.maintenance-status`; tests omit it.
     pub fn start_with_status(
         tasks: Vec<Task>,

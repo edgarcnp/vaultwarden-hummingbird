@@ -54,7 +54,7 @@ pub(super) fn read(state_dir: &str, key: &str) -> Option<Known> {
     read_with_legacy(state_dir, key, None)
 }
 
-/// [`read`] with one extra fallback: the key this identity used before the
+/// `read` with one extra fallback: the key this identity used before the
 /// remote label was excluded. A missing new-keyed file is checked against
 /// that old-keyed file once, so upgrading does not orphan a deployment's
 /// lineage; the next write uses the new key. As with every fallback, only a
