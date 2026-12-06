@@ -6,6 +6,7 @@ use crate::runtime::sync::synced::Roots;
 use crate::runtime::sync::test_support::{
     empty_listing, fake_bucket, fake_bucket_capturing, req_path, sync_cfg,
 };
+use crate::s3::MAX_SYNC_OBJECT_BYTES;
 use crate::util::hash::sha256_file;
 
 /// Superseded content-addressed objects are deleted once the manifest
@@ -65,6 +66,67 @@ fn gc_deletes_only_superseded_objects() {
         "the superseded object is deleted: {body:?}"
     );
     assert!(!body.contains(&sha), "the current object is kept: {body:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One over-cap attachment makes every push "failed", but upload
+/// failures do not make the committed manifest untrustworthy: GC and
+/// tombstone pruning must still run, or deleted data accumulates forever.
+#[test]
+fn gc_runs_even_when_an_unrelated_upload_fails() {
+    let root = std::env::temp_dir().join(format!("vw-sup-gcfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    // A sparse file: stat reports the over-cap size without allocating it.
+    let big = std::fs::File::create(root.join("attachments/big")).unwrap();
+    big.set_len(MAX_SYNC_OBJECT_BYTES + 1).unwrap();
+    drop(big);
+    let sha = sha256_file(root.join("rsa_key").to_str().unwrap()).unwrap();
+    let old = "e".repeat(64);
+    let manifest = format!("v1\n{sha} 3 rsa_key\n");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>objects/rsa_key/{old}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>3</Size></Contents>\
+         <Contents><Key>objects/rsa_key/{sha}</Key><LastModified>2026-01-02T00:00:00.000Z</LastModified><Size>3</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && path.ends_with("/manifest") {
+            (200, manifest.clone().into_bytes())
+        } else if line.starts_with("GET") && path.ends_with("/tombstones") {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("POST") && line.contains("delete=") {
+            (
+                200,
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                  <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                  </DeleteResult>"
+                    .to_vec(),
+            )
+        } else {
+            (200, Vec::new())
+        }
+    });
+    assert!(
+        !sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "the oversized attachment must fail the push"
+    );
+    let seen = seen.lock().unwrap().clone();
+    let batch = seen
+        .iter()
+        .find(|(line, _)| line.starts_with("POST") && line.contains("delete="))
+        .expect("GC must still run after an unrelated upload failure");
+    assert!(
+        String::from_utf8_lossy(&batch.1).contains(&old),
+        "the superseded object is deleted despite the failed upload"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

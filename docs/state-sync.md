@@ -95,7 +95,9 @@ deleting bucket data.
   Delete in smaller batches, or clear the bucket to reset a vault
   intentionally.
 - Tombstoned paths are not restored. Their objects are garbage-collected after
-  another day, and the tombstones themselves are pruned after 30 days.
+  another day, and the tombstones themselves are pruned after 30 days. A failed
+  upload elsewhere in the same push does not disable this collection: it depends
+  only on a committed manifest and a readable tombstone list.
 - A file that reappears locally clears its tombstone on the next push.
 
 A push is refused while the bucket cannot be proven complete, for example

@@ -404,10 +404,12 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
             }
         }
     }
-    // Garbage collection needs a durable manifest: deleting a superseded
-    // object whose replacement is not committed would destroy the only
-    // copy. It is best-effort and never fails the push.
-    if manifest_committed && tombstones_trusted && !failed {
+    // Garbage collection needs a durable manifest and a trusted tombstone
+    // list: deleting a superseded object whose replacement is not committed
+    // would destroy the only copy. An unrelated upload failure does not
+    // affect either precondition, so it must not disable GC and let deleted
+    // data accumulate forever. It is best-effort and never fails the push.
+    if manifest_committed && tombstones_trusted {
         gc_objects(&client, cfg, &manifest, &mut tombstones, &abort);
     }
     // Forget repairs for files this volume no longer has (nothing to
