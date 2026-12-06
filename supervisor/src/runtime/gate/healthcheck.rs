@@ -96,14 +96,14 @@ mod tests {
         }
     }
 
-    /// A gate that is not yet bound (early boot) must be retried until the
-    /// budget runs out — and the probe must never hang past it.
+    /// A gate that accepts but never answers (early boot, hung accept loop)
+    /// must be retried until the budget runs out — and the probe must never
+    /// hang past it. Holding the port avoids the release-and-rebind race
+    /// that made the old unbound-port version flaky under parallel tests.
     #[test]
-    fn healthcheck_is_bounded_when_the_gate_is_not_bound() {
-        // Claim an ephemeral port, then release it: nothing listens there.
-        let free = bind(0).unwrap();
-        let addr = format!("127.0.0.1:{}", free.local_addr().unwrap().port());
-        drop(free);
+    fn healthcheck_is_bounded_when_the_gate_does_not_answer() {
+        let held = bind(0).unwrap();
+        let addr = format!("127.0.0.1:{}", held.local_addr().unwrap().port());
         let budget = Duration::from_millis(300);
         let start = Instant::now();
         assert!(!healthcheck_until(addr.parse().unwrap(), budget));
@@ -111,6 +111,7 @@ mod tests {
             start.elapsed() < Duration::from_secs(30),
             "healthcheck did not return within 30s"
         );
+        drop(held);
     }
 
     #[test]
