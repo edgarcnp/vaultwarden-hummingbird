@@ -77,6 +77,11 @@ pub const BACKUP_FIRST_DELAY: Duration = Duration::from_secs(60);
 /// attachment is not mistaken for a deletion; the boot pass has already
 /// restored identity, keys, config, and certs.
 pub const BULK_RESTORE_FIRST_DELAY: Duration = Duration::from_secs(10);
+/// Overall budget for the one-shot bulk restore. Shorter than a push: the
+/// same reactor thread also runs the first DB backup, so a huge attachment
+/// tree must not delay backups for an hour. A timed-out pass leaves the
+/// bulk-restore sentinel set, so it cannot cause deletions.
+pub const BULK_RESTORE_BUDGET: Duration = Duration::from_secs(15 * 60);
 /// Delay before the first periodic state push, also measured from the vault
 /// starting: vaultwarden creates `/data/rsa_key.pem` during startup, so a
 /// push a little later is the first that can carry it. It runs before the

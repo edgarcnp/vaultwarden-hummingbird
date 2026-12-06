@@ -463,7 +463,7 @@ pub fn restore_state(cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
 /// Pull user content (attachments and Sends) after the vault starts. Bounded
 /// by the same budget as one push; a stop request aborts it.
 pub fn restore_bulk(cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + crate::config::SYNC_RUN_BUDGET;
+    let deadline = Instant::now() + crate::config::BULK_RESTORE_BUDGET;
     restore_scoped_at(&Roots::production(), cfg, RestoreScope::Bulk, || {
         abort() || Instant::now() >= deadline
     })
@@ -616,7 +616,12 @@ fn restore_scoped_at(
         }
         if abort() {
             // The pull is incomplete; false is the honest result, and the
-            // record must survive for the push guard.
+            // record must survive for the push guard. Add the scope sentinel
+            // because the unprocessed targets are still unknown: a timed-out
+            // bulk pass must not let the next push tombstone them.
+            if let Some(sentinel) = scope.sentinel() {
+                incomplete.insert(sentinel.to_string());
+            }
             write_incomplete(&roots.state, cfg, &incomplete);
             return false;
         }
