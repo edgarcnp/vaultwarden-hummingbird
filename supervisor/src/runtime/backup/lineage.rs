@@ -5,9 +5,9 @@
 //! last pushed or imported; pushes from a DB that cannot prove continuity
 //! are refused
 //! instead of silently shadowing good backups. An explicit adoption
-//! (`SUPERVISOR_DB_BACKUP_RESTORE=true`) overwrites a stale or missing
-//! sidecar: the remedy must work, or a crash between the manifest write
-//! and the sidecar write would jam backups forever.
+//! (`SUPERVISOR_DB_BACKUP_ADOPT=true`, separate from `RESTORE`) overwrites a
+//! stale or missing sidecar: the remedy must work, or a crash between the
+//! manifest write and the sidecar write would jam backups forever.
 
 use std::path::Path;
 
@@ -75,7 +75,7 @@ pub(super) fn read(state_dir: &str, key: &str) -> Option<Known> {
 
 /// Record the newest generation for this lineage. Best-effort: a failed
 /// write is logged loudly — the next push refuses (missing continuity)
-/// rather than guess, and RESTORE=true adoption can re-establish it.
+/// rather than guess, and ADOPT=true can re-establish it.
 pub(super) fn write(state_dir: &str, key: &str, generation: u64) {
     write_text(state_dir, key, &format!("{generation}\n"));
 }

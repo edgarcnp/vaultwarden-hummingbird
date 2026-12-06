@@ -100,7 +100,7 @@ layout. Config resolution follows, then these phases:
 
 | Phase | Purpose | On stop | On failure |
 | --- | --- | --- | --- |
-| `AdoptLineage` | Let a non-empty upgraded DB adopt the bucket's newest backup generation | skip | never fails |
+| `AdoptLineage` | With `SUPERVISOR_DB_BACKUP_ADOPT`, let a non-empty DB adopt the bucket's newest backup generation | skip | logged only |
 | `RestoreDb` | Restore the newest usable dump into an empty DB | exit `0` | exit `1`; never start on partial state |
 | `RestoreState` | Pull missing durable files from S3 | skip | log and continue |
 | `Tailscaled` | Start the daemon | exit `0` | exit `1` |

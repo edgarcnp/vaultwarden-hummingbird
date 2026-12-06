@@ -22,6 +22,11 @@ pub struct DbBackupConfig {
     /// Restore the newest dump into an empty DB at boot
     /// (`SUPERVISOR_DB_BACKUP_RESTORE`).
     pub restore: bool,
+    /// One-shot: adopt the bucket's newest generation as this database's
+    /// lineage (`SUPERVISOR_DB_BACKUP_ADOPT`). Separate from `restore` so
+    /// the stale-DB shadow guard is never bypassed by the flag that arms
+    /// normal boot restores.
+    pub adopt: bool,
     /// Local staging directory for in-flight dumps and pulls.
     pub staging: String,
     /// Supervisor-only directory for the lineage and hash sidecars; never
@@ -79,6 +84,7 @@ mod tests {
             interval: Duration::from_secs(60),
             keep: 3,
             restore: false,
+            adopt: false,
             staging: "/state/db-backups".into(),
             state_dir: "/state".into(),
         }

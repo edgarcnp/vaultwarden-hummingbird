@@ -4,7 +4,7 @@
 //!
 //! | Phase        | Stop request                       | Failure                     |
 //! |--------------|------------------------------------|-----------------------------|
-//! | AdoptLineage | non-fatal (skips)                  | never fails                 |
+//! | AdoptLineage | non-fatal (skips)                  | logged only                 |
 //! | RestoreDb    | exit 0 (clean boot abort)          | exit 1: never start the     |
 //! |              |                                    | vault on partial state      |
 //! | RestoreState | non-fatal (skips)                  | logged; continue            |
@@ -43,7 +43,8 @@ enum Outcome {
 /// loop's tail and never returns.
 #[derive(Clone, Copy)]
 enum Phase {
-    /// Adopt the bucket's newest generation when the DB is non-empty.
+    /// Adopt the bucket's newest generation when the DB is non-empty
+    /// and `SUPERVISOR_DB_BACKUP_ADOPT` explicitly asks for it.
     AdoptLineage,
     /// Restore the DB when it is empty.
     RestoreDb,
@@ -107,9 +108,10 @@ impl Boot {
                 Outcome::Next
             }
             Phase::AdoptLineage => {
-                // restore=true declares the bucket authoritative, which
-                // lets an upgraded (non-empty, unproven) DB continue
-                // pushing instead of being refused at the first tick.
+                // ADOPT=true declares the bucket authoritative, which lets
+                // an upgraded (non-empty, unproven) DB continue pushing
+                // instead of being refused at the first tick. RESTORE does
+                // not imply this: that flag only fills an empty DB.
                 if let Some(backup) = &self.cfg.backup {
                     adopt_lineage(backup, stopping);
                 }

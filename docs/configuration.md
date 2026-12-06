@@ -145,7 +145,8 @@ SUPERVISOR_S3_URL_STYLE=virtual
 | `SUPERVISOR_DB_BACKUP` | `false` | Enable scheduled dumps. Requires the S3 settings above. |
 | `SUPERVISOR_DB_BACKUP_INTERVAL` | `21600` | Seconds between dumps. `0` or more than seven days falls back to the default. |
 | `SUPERVISOR_DB_BACKUP_KEEP` | `3` | Dumps to keep. `0` or more than `1000` falls back to the default. |
-| `SUPERVISOR_DB_BACKUP_RESTORE` | `false` | At boot, load the newest usable dump into an empty database. Never overwrites existing data. |
+| `SUPERVISOR_DB_BACKUP_RESTORE` | `false` | At boot, load the newest usable dump into an empty database. Never overwrites existing data and never adopts a non-empty database. An unusable S3 setup refuses the boot instead of silently disabling the restore. |
+| `SUPERVISOR_DB_BACKUP_ADOPT` | `false` | One-shot: adopt the bucket's newest generation as this database's lineage. Set it for one boot, then remove it. Separate from restore so a stale database is never blessed silently. |
 
 See [backups](backup.md) for the dump, manifest, and restore rules.
 

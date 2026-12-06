@@ -1,7 +1,8 @@
 //! DB backup knob resolution (SUPERVISOR_DB_BACKUP*): builds a
-//! [`DbBackupConfig`] from the env/file layer. Periodic dumps and boot-time
-//! restore arm independently; misconfigurations degrade to backup disabled
-//! (never block the vault).
+//! [`DbBackupConfig`] from the env/file layer. Periodic dumps arm
+//! independently and degrade to disabled on misconfiguration; an explicit
+//! boot restore or lineage adoption refuses the boot instead, because
+//! silently booting fresh would hide both the request and the backups.
 
 use std::time::Duration;
 
@@ -16,13 +17,17 @@ use super::spec::DbBackupConfig;
 use crate::util::log;
 
 /// Resolve `SUPERVISOR_DB_BACKUP*` from the merged knob layer and the vault's
-/// DB URL. Returns `None` when dumps and restore are both off or the setup is
-/// unusable; a misconfiguration never blocks the boot.
+/// DB URL.
+///
+/// `Ok(None)` = dumps/restore/adopt are all off, or a periodic-only setup
+/// degraded to disabled. `Err` = an explicit restore or adoption cannot be
+/// satisfied: the caller must refuse the boot rather than start fresh, or
+/// the next boot would adopt the fresh database over the real backups.
 pub(crate) fn resolve_backup(
     knob: &dyn Fn(&str, &str) -> String,
     sync: Option<&SyncConfig>,
     db_url: Option<String>,
-) -> Option<DbBackupConfig> {
+) -> anyhow::Result<Option<DbBackupConfig>> {
     let periodic = parse_flag(
         "SUPERVISOR_DB_BACKUP",
         &knob("SUPERVISOR_DB_BACKUP", ""),
@@ -33,15 +38,30 @@ pub(crate) fn resolve_backup(
         &knob("SUPERVISOR_DB_BACKUP_RESTORE", ""),
         false,
     );
-    if !periodic && !restore {
-        return None;
+    let adopt = parse_flag(
+        "SUPERVISOR_DB_BACKUP_ADOPT",
+        &knob("SUPERVISOR_DB_BACKUP_ADOPT", ""),
+        false,
+    );
+    if !periodic && !restore && !adopt {
+        return Ok(None);
     }
+    // A restore or adoption is an explicit operator request for the
+    // bucket's state. Degrading it to "disabled" would boot a fresh DB and
+    // make the request invisible; refuse the boot instead.
+    let explicit = restore || adopt;
     let Some(sync) = sync else {
+        if explicit {
+            anyhow::bail!(
+                "SUPERVISOR_DB_BACKUP_RESTORE/ADOPT is set but SUPERVISOR_S3_* is \
+                 unusable; refusing to start without the requested backup source"
+            );
+        }
         log::err(
             "config: SUPERVISOR_DB_BACKUP* set without SUPERVISOR_S3_REMOTE and \
              SUPERVISOR_S3_ACCESS_KEY_ID/SECRET_ACCESS_KEY; backup disabled",
         );
-        return None;
+        return Ok(None);
     };
 
     // The vault's sqlite DB: explicit VAULTWARDEN_DATABASE_URL (vaultwarden
@@ -52,6 +72,13 @@ pub(crate) fn resolve_backup(
             Some(path) => path,
             None => {
                 let scheme = dburl::scheme_for_log(url);
+                if explicit {
+                    anyhow::bail!(
+                        "VAULTWARDEN_DATABASE_URL scheme '{}' is not a usable sqlite path; \
+                         refusing to start while a restore/adoption is requested",
+                        log::sanitize(&scheme)
+                    );
+                }
                 if scheme == "sqlite" {
                     log::err(
                         "config: VAULTWARDEN_DATABASE_URL names an empty sqlite path; \
@@ -64,7 +91,7 @@ pub(crate) fn resolve_backup(
                         log::sanitize(&scheme)
                     ));
                 }
-                return None;
+                return Ok(None);
             }
         },
         None => {
@@ -113,16 +140,17 @@ pub(crate) fn resolve_backup(
         k => k,
     };
 
-    Some(DbBackupConfig {
+    Ok(Some(DbBackupConfig {
         sync: sync.clone(),
         db_path,
         periodic,
         interval: Duration::from_secs(secs),
         keep: keep as usize,
         restore,
+        adopt,
         staging: BACKUP_STAGING.to_string(),
         state_dir: SUPERVISOR_STATE.to_string(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -143,9 +171,17 @@ mod tests {
         ("SUPERVISOR_S3_ENDPOINT", "https://s3.example.invalid"),
     ];
 
-    /// Build a backup config from an explicit knob map; the process env is
-    /// never touched.
-    fn resolved(vars: &[(&str, &str)]) -> Option<DbBackupConfig> {
+    /// Build a backup config from an explicit knob map, preserving a
+    /// fail-closed resolution error; the process env is never touched.
+    fn try_resolved(vars: &[(&str, &str)]) -> anyhow::Result<Option<DbBackupConfig>> {
+        try_resolved_with_url(vars, None)
+    }
+
+    /// Like [`try_resolved`], with the vault's DB URL injected.
+    fn try_resolved_with_url(
+        vars: &[(&str, &str)],
+        db_url: Option<&str>,
+    ) -> anyhow::Result<Option<DbBackupConfig>> {
         let map: BTreeMap<String, String> = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -164,32 +200,19 @@ mod tests {
                     .unwrap_or_else(|| default.to_string())
             },
             sync.as_ref(),
-            None,
+            db_url.map(str::to_string),
         )
+    }
+
+    /// Build a backup config from an explicit knob map; the process env is
+    /// never touched. Panics on a fail-closed resolution error.
+    fn resolved(vars: &[(&str, &str)]) -> Option<DbBackupConfig> {
+        try_resolved(vars).expect("config resolves")
     }
 
     /// Like [`resolved`], with the vault's DB URL injected.
     fn resolved_with_url(vars: &[(&str, &str)], db_url: &str) -> Option<DbBackupConfig> {
-        let map: BTreeMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let sync = crate::config::sync::resolve_sync(&|key, default| {
-            map.get(key)
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .unwrap_or_else(|| default.to_string())
-        });
-        resolve_backup(
-            &|key, default| {
-                map.get(key)
-                    .filter(|v| !v.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| default.to_string())
-            },
-            sync.as_ref(),
-            Some(db_url.to_string()),
-        )
+        try_resolved_with_url(vars, Some(db_url)).expect("config resolves")
     }
 
     #[test]
@@ -210,8 +233,8 @@ mod tests {
 
     #[test]
     fn requires_s3_state_sync() {
+        // Periodic-only backup degrades to disabled.
         assert!(resolved(&[("SUPERVISOR_DB_BACKUP", "true")]).is_none());
-        assert!(resolved(&[("SUPERVISOR_DB_BACKUP_RESTORE", "true")]).is_none());
         // remote without credentials disables sync itself -> no backup
         assert!(
             resolved(&[
@@ -220,6 +243,71 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    /// An explicitly requested restore or adoption must never degrade to
+    /// "disabled" and boot fresh: the operator asked for the bucket's
+    /// state, so an unusable S3 configuration refuses the boot.
+    #[test]
+    fn explicit_restore_and_adopt_refuse_unusable_s3() {
+        assert!(try_resolved(&[("SUPERVISOR_DB_BACKUP_RESTORE", "true")]).is_err());
+        assert!(try_resolved(&[("SUPERVISOR_DB_BACKUP_ADOPT", "true")]).is_err());
+        // Remote configured but credentials missing: sync itself resolves
+        // to None, and restore must still refuse.
+        assert!(
+            try_resolved(&[
+                ("SUPERVISOR_S3_REMOTE", "r2:vw-state"),
+                ("SUPERVISOR_DB_BACKUP_RESTORE", "true"),
+            ])
+            .is_err()
+        );
+        // An unusable DB URL is equally fatal when a restore is requested.
+        assert!(
+            try_resolved_with_url(
+                &[
+                    S3_KNOBS[0],
+                    S3_KNOBS[1],
+                    S3_KNOBS[2],
+                    S3_KNOBS[3],
+                    ("SUPERVISOR_DB_BACKUP_RESTORE", "true"),
+                ],
+                Some("postgres://u:p@h/db"),
+            )
+            .is_err()
+        );
+        // Periodic-only backup keeps the documented fail-open behavior.
+        assert!(
+            try_resolved_with_url(
+                &[
+                    S3_KNOBS[0],
+                    S3_KNOBS[1],
+                    S3_KNOBS[2],
+                    S3_KNOBS[3],
+                    ("SUPERVISOR_DB_BACKUP", "true"),
+                ],
+                Some("postgres://u:p@h/db"),
+            )
+            .expect("periodic-only degrades")
+            .is_none()
+        );
+    }
+
+    /// Adoption is its own one-shot action: it does not arm normal restore,
+    /// and normal restore does not arm adoption.
+    #[test]
+    fn adopt_is_separate_from_restore() {
+        let mut vars: Vec<(&str, &str)> = S3_KNOBS.to_vec();
+        vars.push(("SUPERVISOR_DB_BACKUP_ADOPT", "true"));
+        let cfg = resolved(&vars).expect("adopt enabled");
+        assert!(cfg.adopt);
+        assert!(!cfg.restore);
+        assert!(!cfg.periodic);
+
+        let mut vars: Vec<(&str, &str)> = S3_KNOBS.to_vec();
+        vars.push(("SUPERVISOR_DB_BACKUP_RESTORE", "true"));
+        let cfg = resolved(&vars).expect("restore enabled");
+        assert!(cfg.restore);
+        assert!(!cfg.adopt);
     }
 
     #[test]

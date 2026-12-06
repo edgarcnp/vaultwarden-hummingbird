@@ -83,7 +83,8 @@ only into a database it can prove is empty. It never overwrites existing data.
 - A damaged or missing candidate falls back to the next older one.
 - If the database is unreadable, the bucket cannot be listed, or the transport
   fails, the boot is refused rather than guessed. An explicitly requested
-  restore never boots fresh behind the operator's back.
+  restore never boots fresh behind the operator's back, and an unusable S3
+  configuration refuses the boot instead of disabling the restore.
 - The whole fallback is bounded by a 30-minute budget.
 
 To restore by hand, stop the vault and replace `/data/db.sqlite3` with a dump.
@@ -96,9 +97,12 @@ bucket's newest generation. A sidecar on `/state`
 (`db-backups-<key>.state`) records that ownership. A stale or foreign database
 that cannot prove continuity is refused, so it cannot shadow good backups.
 
-`SUPERVISOR_DB_BACKUP_RESTORE=true` adopts the bucket's newest generation,
-which is also the remedy after moving a volume or restoring by hand. A push is
-refused while the bucket cannot be listed or the manifest cannot be read.
+`SUPERVISOR_DB_BACKUP_ADOPT=true` adopts the bucket's newest generation for a
+non-empty database, which is also the remedy after moving a volume or restoring
+by hand. It is separate from `RESTORE` on purpose: the flag that arms normal
+boot restores never blesses a foreign or stale database. Set it for one boot,
+then remove it. A push is refused while the bucket cannot be listed or the
+manifest cannot be read.
 
 ## A graceful stop
 

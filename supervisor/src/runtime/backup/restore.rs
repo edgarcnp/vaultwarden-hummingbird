@@ -238,15 +238,17 @@ fn legacy_candidates(
         .collect())
 }
 
-/// Boot-time lineage adoption (`SUPERVISOR_DB_BACKUP_RESTORE=true`): the
+/// Boot-time lineage adoption (`SUPERVISOR_DB_BACKUP_ADOPT=true`): the
 /// flag declares the bucket authoritative for this data volume, so a
 /// non-empty database adopts the bucket's newest generation — an upgrade
 /// from before the guard existed, a volume the operator knows matches the
 /// bucket, or a stale sidecar after a crash (the remedy the refusal
 /// message names; it must work even when a stale sidecar is present).
-/// Without the flag the tick refuses, loudly, and nothing is guessed.
+/// Deliberately separate from `RESTORE`: the flag that arms a normal boot
+/// restore must never silently bless a foreign or stale database. Without
+/// `ADOPT` the tick refuses, loudly, and nothing is guessed.
 pub fn adopt_lineage(cfg: &DbBackupConfig, abort: impl Fn() -> bool) {
-    if !cfg.restore {
+    if !cfg.adopt {
         return;
     }
     if !matches!(is_empty(cfg), Ok(false)) {
@@ -478,10 +480,33 @@ mod tests {
             .unwrap();
         drop(conn);
         let mut cfg = support::cfg();
-        cfg.restore = true;
+        cfg.adopt = true;
         cfg.db_path = db_path;
         adopt_lineage(&cfg, || false);
         assert!(lineage::read(&cfg.state_dir, &cfg.sidecar_key()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RESTORE only fills an empty DB: it must not bless a non-empty
+    /// database, even with a listable bucket (the stale-DB shadow guard).
+    #[test]
+    fn restore_does_not_adopt_a_non_empty_database() {
+        let dir = std::env::temp_dir().join(format!("vw-sup-noadpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("db.sqlite3").to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+        drop(conn);
+        let mut cfg = support::cfg();
+        cfg.restore = true;
+        cfg.db_path = db_path;
+        adopt_lineage(&cfg, || false);
+        assert!(
+            lineage::read(&cfg.state_dir, &cfg.sidecar_key()).is_none(),
+            "restore must never adopt a non-empty database"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

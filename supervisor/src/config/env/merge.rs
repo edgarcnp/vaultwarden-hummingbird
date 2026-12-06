@@ -324,7 +324,13 @@ impl Config {
         // `DATABASE_URL` in the file already refused the boot above.
         let db_url = non_empty(lookup("VAULTWARDEN_DATABASE_URL"))
             .or_else(|| non_empty(file.child.get("DATABASE_URL").cloned()));
-        let backup = resolve_backup(&knob, sync.as_ref(), db_url.clone());
+        let backup = match resolve_backup(&knob, sync.as_ref(), db_url.clone()) {
+            Ok(backup) => backup,
+            Err(e) => {
+                log::err(&format!("config: {e}; refusing to start"));
+                return None;
+            }
+        };
 
         // A key is required only when no other source can supply identity:
         // a valid local state file, or a sync bucket that covers it.
@@ -369,14 +375,23 @@ impl Config {
             ]
             .iter()
             .any(|key| !knob(key, "").is_empty());
-            let backup_requested = [
-                "SUPERVISOR_DB_BACKUP",
-                "SUPERVISOR_DB_BACKUP_INTERVAL",
-                "SUPERVISOR_DB_BACKUP_KEEP",
-                "SUPERVISOR_DB_BACKUP_RESTORE",
-            ]
-            .iter()
-            .any(|key| !knob(key, "").is_empty());
+            // Flags count only when they are actually true: an explicit
+            // "=false" disables persistence and must not refuse the boot.
+            let backup_requested =
+                parse_flag("SUPERVISOR_DB_BACKUP", &raw("SUPERVISOR_DB_BACKUP"), false)
+                    || parse_flag(
+                        "SUPERVISOR_DB_BACKUP_RESTORE",
+                        &raw("SUPERVISOR_DB_BACKUP_RESTORE"),
+                        false,
+                    )
+                    || parse_flag(
+                        "SUPERVISOR_DB_BACKUP_ADOPT",
+                        &raw("SUPERVISOR_DB_BACKUP_ADOPT"),
+                        false,
+                    )
+                    || ["SUPERVISOR_DB_BACKUP_INTERVAL", "SUPERVISOR_DB_BACKUP_KEEP"]
+                        .iter()
+                        .any(|key| !knob(key, "").is_empty());
             if s3_requested && sync.is_none() {
                 log::err(
                     "config: temporary-storage mode is declared but SUPERVISOR_S3_* is \

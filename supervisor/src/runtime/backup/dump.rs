@@ -91,8 +91,8 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
     if matches!(lineage::verdict(known, manifest.latest()), Verdict::Refuse) {
         log::err(&format!(
             "db backup: the bucket holds a newer backup than this database's lineage; \
-             refusing to shadow it — boot with SUPERVISOR_DB_BACKUP_RESTORE=true to \
-             adopt generation {}, or clear the bucket to start a new generation",
+             refusing to shadow it — boot once with SUPERVISOR_DB_BACKUP_ADOPT=true \
+             to adopt generation {}, or clear the bucket to start a new generation",
             manifest.latest(),
         ));
         return;

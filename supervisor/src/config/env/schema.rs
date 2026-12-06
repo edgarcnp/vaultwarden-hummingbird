@@ -124,6 +124,11 @@ static KNOBS: &[Knob] = &[
         default: None,
     },
     Knob {
+        name: "SUPERVISOR_DB_BACKUP_ADOPT",
+        policy: FilePolicy::File,
+        default: None,
+    },
+    Knob {
         name: "SUPERVISOR_S3_REMOTE",
         policy: FilePolicy::File,
         default: None,

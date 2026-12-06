@@ -37,6 +37,7 @@ pub(super) fn cfg_with_sync(sync: SyncConfig) -> DbBackupConfig {
         interval: Duration::from_secs(43_200),
         keep: 3,
         restore: false,
+        adopt: false,
         staging: base.join("staging").to_string_lossy().into_owned(),
         state_dir: base.to_string_lossy().into_owned(),
     }
