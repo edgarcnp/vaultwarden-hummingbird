@@ -6,26 +6,26 @@
 //! [`super::state`] carries the shared module doc: the durable set, the
 //! content-addressed layout, and the failure posture both directions keep.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::config::{SYNC_RUN_BUDGET, SyncConfig};
-use crate::s3::{Client, MAX_SYNC_OBJECT_BYTES};
+use crate::s3::MAX_SYNC_OBJECT_BYTES;
 use crate::util::hash::sha256_reader;
 use crate::util::log;
 
+mod gc;
+
 use super::cache::Cache;
-use super::manifest::{Entry, MANIFEST_NAME, Manifest};
+use super::manifest::{Entry, Manifest};
 use super::state::{
     BULK_SENTINEL, CRITICAL_SENTINEL, build, load_manifest, load_tombstones, object_key,
-    read_incomplete, read_repair, remote_only_files, split_object_key, store_manifest,
-    store_tombstones, write_repair,
+    read_incomplete, read_repair, remote_only_files, store_manifest, store_tombstones,
+    write_repair,
 };
 use super::synced::{Roots, is_bulk, is_deletable, is_synced_file, local_synced_files};
-use super::tombstone::{
-    MAX_GC_DELETES, MAX_TOMBSTONES_PER_RUN, Missing, TOMBSTONES_NAME, Tombstones, now_unix,
-};
+use super::tombstone::{MAX_TOMBSTONES_PER_RUN, Missing, Tombstones, now_unix};
 
 /// Wait (bounded) for vaultwarden's signing key so the first push carries it.
 /// Returns false on timeout or a stop request; the caller still pushes, logging
@@ -445,7 +445,7 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     // affect either precondition, so it must not disable GC and let deleted
     // data accumulate forever. It is best-effort and never fails the push.
     if manifest_committed && tombstones_trusted {
-        gc_objects(&client, cfg, &manifest, &mut tombstones, &abort);
+        gc::gc_objects(&client, cfg, &manifest, &mut tombstones, &abort);
     }
     // Forget repairs for files this volume no longer has (nothing to
     // re-upload) and record the rest for the next push.
@@ -453,119 +453,6 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     repair.retain(|rel| present.contains(rel));
     write_repair(&roots.state, cfg, &repair);
     cache.save(&roots.state, cfg);
-    !failed
-}
-
-/// Bounded object GC over one listing. Deletes only objects a durable manifest
-/// supersedes or a grace-old tombstone covers; anything else stays (it may be a
-/// crash's only copy). Never fails the push.
-fn gc_objects(
-    client: &Client,
-    cfg: &SyncConfig,
-    manifest: &Manifest,
-    tombstones: &mut Tombstones,
-    abort: &impl Fn() -> bool,
-) -> bool {
-    let listed = match client.list(cfg.prefix(), abort) {
-        Ok(listed) => listed,
-        Err(e) => {
-            log::info(&format!("state sync: garbage collection skipped ({e})"));
-            return false;
-        }
-    };
-    let (deletable, prunable) = tombstones.gc_candidates(now_unix());
-    let deletable: BTreeSet<String> = deletable.into_iter().collect();
-    let present: BTreeMap<&str, u64> = listed
-        .iter()
-        .map(|item| (item.key.as_str(), item.size))
-        .collect();
-    let mut keys: Vec<String> = Vec::new();
-    let mut capped = false;
-    for item in &listed {
-        if abort() {
-            return false;
-        }
-        let key = &item.key;
-        let delete = if let Some((rel, sha)) = split_object_key(key, cfg.prefix()) {
-            if !is_synced_file(rel, cfg.state_file.as_deref()) {
-                continue;
-            }
-            match manifest.get(rel) {
-                Some(current) => {
-                    // Never delete a fallback copy while the manifest's
-                    // current object is absent or the wrong size: that
-                    // copy may be the only restorable version.
-                    let current_key =
-                        format!("{}{}", cfg.prefix(), object_key(rel, &current.sha256));
-                    let legacy_key = format!("{}{rel}", cfg.prefix());
-                    let current_present = present
-                        .get(current_key.as_str())
-                        .is_some_and(|size| *size == current.size)
-                        || present
-                            .get(legacy_key.as_str())
-                            .is_some_and(|size| *size == current.size);
-                    (current.sha256 != sha && current_present) || deletable.contains(rel)
-                }
-                None => deletable.contains(rel),
-            }
-        } else if let Some(rel) = key.strip_prefix(cfg.prefix()) {
-            if rel == MANIFEST_NAME
-                || rel == TOMBSTONES_NAME
-                || !is_synced_file(rel, cfg.state_file.as_deref())
-            {
-                continue;
-            }
-            deletable.contains(rel)
-        } else {
-            false
-        };
-        if !delete {
-            continue;
-        }
-        if keys.len() >= MAX_GC_DELETES {
-            log::info(&format!(
-                "state sync: garbage collection hit its {MAX_GC_DELETES}-delete cap; \
-                 the next push continues"
-            ));
-            capped = true;
-            break;
-        }
-        keys.push(key.clone());
-    }
-    let mut deletes = 0usize;
-    let mut failed = false;
-    if !keys.is_empty() {
-        match client.delete_many(&keys, abort) {
-            Ok(()) => deletes = keys.len(),
-            Err(e) => {
-                log::err(&format!(
-                    "state sync: cannot garbage-collect the selected objects ({e}); \
-                     the next push retries"
-                ));
-                failed = true;
-            }
-        }
-    }
-    let mut pruned = false;
-    if !failed && !capped {
-        for rel in prunable {
-            if tombstones.remove(&rel) {
-                pruned = true;
-            }
-        }
-    }
-    if pruned && let Err(e) = store_tombstones(client, cfg, tombstones, abort) {
-        log::err(&format!(
-            "state sync: cannot prune the tombstone list ({e}); the next push retries"
-        ));
-        failed = true;
-    }
-    if deletes > 0 {
-        log::info(&format!(
-            "state sync: garbage-collected {deletes} object(s) ({})",
-            cfg.remote
-        ));
-    }
     !failed
 }
 
