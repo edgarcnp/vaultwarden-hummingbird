@@ -126,16 +126,32 @@ pub fn start_vw(cfg: &Config, tsd: Handle) -> ! {
     shutdown(Some(tsd), Some(vw), code, reactor)
 }
 
+/// Send SIGTERM to every supplied child group. Repeated TERMs and
+/// already-dead children are harmless. Split out so the watch tests can
+/// prove both children are asked to stop without exiting the test process.
+fn terminate_all(tsd: Option<&Handle>, vw: Option<&Handle>) {
+    if let Some(t) = tsd {
+        signal_child(t, Signal::SIGTERM);
+    }
+    if let Some(v) = vw {
+        signal_child(v, Signal::SIGTERM);
+    }
+}
+
 /// Tear down every child (TERM each group, KILL after `TERM_GRACE`), wait for
 /// one clean reaper pass, run the reactor's final DB dump and state push, then
 /// exit `code`. Already-dead children and repeated TERMs are harmless.
 pub fn shutdown(tsd: Option<Handle>, vw: Option<Handle>, code: i32, reactor: Option<Reactor>) -> ! {
     log::info("shutting down");
-    if let Some(t) = &tsd {
-        signal_child(t, Signal::SIGTERM);
-        if matches!(reap_until_gone(t, TERM_GRACE), Gone::Stuck) {
-            log::err(&format!("tailscaled (pid {}) did not exit cleanly", t.pid));
-        }
+    // Always TERM both, including the paths that pass a live vault without
+    // a prior signal (a reactor-start failure). Waiting without TERM would
+    // burn the whole grace and then SIGKILL a vault that would have
+    // stopped cleanly.
+    terminate_all(tsd.as_ref(), vw.as_ref());
+    if let Some(t) = &tsd
+        && matches!(reap_until_gone(t, TERM_GRACE), Gone::Stuck)
+    {
+        log::err(&format!("tailscaled (pid {}) did not exit cleanly", t.pid));
     }
     if let Some(v) = &vw
         && matches!(reap_until_gone(v, TERM_GRACE), Gone::Stuck)
@@ -156,4 +172,39 @@ pub fn shutdown(tsd: Option<Handle>, vw: Option<Handle>, code: i32, reactor: Opt
         reactor.drain(PERSIST_BUDGET, PERSIST_FORCED_BUDGET);
     }
     exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Teardown must TERM every child, not only the ones the watch loop
+    //! already signaled.
+
+    use std::process::Command;
+    use std::time::Duration;
+
+    use crate::runtime::spawn;
+
+    use super::*;
+
+    /// A live vault passed straight to teardown (the reactor-start-failure
+    /// path) must get SIGTERM. The shell exits 0 only if it observes TERM;
+    /// without the signal the reaper escalates to SIGKILL (137).
+    #[test]
+    fn teardown_terms_a_vault_that_was_never_signaled() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "trap 'exit 0' TERM; while :; do sleep 0.05; done"]);
+        let vw = spawn(&mut cmd).expect("spawn a TERM-handling vault stand-in");
+        // Let the shell install its trap before the signal arrives.
+        std::thread::sleep(Duration::from_millis(150));
+
+        terminate_all(None, Some(&vw));
+        match reap_until_gone(&vw, Duration::from_secs(2)) {
+            Gone::Reaped(raw) => assert_eq!(
+                exit_code(raw),
+                0,
+                "the vault must stop on TERM, not on the KILL escalation"
+            ),
+            Gone::Stuck => panic!("the stand-in did not exit"),
+        }
+    }
 }
