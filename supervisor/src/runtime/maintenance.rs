@@ -95,6 +95,12 @@ impl TaskStatus {
     /// flooding the log: first failure, third, then every tenth.
     fn record(&mut self, name: &str, ok: bool) {
         if ok {
+            if self.failures > 0 {
+                log::info(&format!(
+                    "maintenance: {name} recovered after {} failed run(s)",
+                    self.failures
+                ));
+            }
             self.failures = 0;
             self.last_success_unix = unix_now();
             return;
