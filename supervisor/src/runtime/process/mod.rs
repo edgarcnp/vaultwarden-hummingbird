@@ -21,6 +21,6 @@ pub use child::{
 pub use env::EnvGrant;
 pub use reap::{Gone, exit_code, reap_until_gone};
 pub use reaper::Handle;
-pub use run::{apply_env, run_bounded, run_bounded_capture};
+pub use run::{apply_env, run_bounded_as, run_bounded_capture_as};
 pub use signals::{install_signal_handlers, stopping, take_stop};
 pub use watch::{shutdown, start_vw};

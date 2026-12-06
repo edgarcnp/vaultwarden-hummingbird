@@ -1,6 +1,8 @@
 //! tailscaled and the `tailscale` CLI: the daemon runs under its own UID
 //! in its own process group with an allow-listed env, dropped capabilities,
-//! and `no_new_privs`; every CLI call is bounded. `tailscale up` joins the
+//! and `no_new_privs`; every CLI call is bounded. The CLI runs under the
+//! daemon's uid in the default mode (PID 1's in single-uid mode), so the
+//! LocalAPI accepts its writes without root or an operator. `tailscale up` joins the
 //! tailnet (or rejoins from restored state); `tailscale serve` exposes the
 //! loopback vault and is verified against `serve status` before boot proceeds.
 
@@ -11,8 +13,8 @@ use crate::config::{
     TAILSCALE, TAILSCALE_DIR, TAILSCALE_GID, TAILSCALED, TAILSCALED_GROUPS, TAILSCALED_UID,
 };
 use crate::runtime::{
-    Credentials, Handle, TUN_CAPS, apply_env, child_credentials, run_bounded, run_bounded_capture,
-    spawn_as, spawn_as_with_caps,
+    Credentials, Handle, TUN_CAPS, apply_env, child_credentials, run_bounded_as,
+    run_bounded_capture_as, spawn_as, spawn_as_with_caps,
 };
 use crate::util::{StagedFile, log};
 
@@ -25,6 +27,21 @@ pub(crate) const TAILSCALED_CREDS: Credentials = Credentials {
     groups: &TAILSCALED_GROUPS,
     umask: 0o007,
 };
+
+/// The identity every CLI call runs under. In the default multi-uid mode it
+/// is the daemon's uid: Tailscale's LocalAPI grants write access to the
+/// daemon's own uid, and it keeps the CLI out of the supervisor's dotenv and
+/// PID 1's environment. In single-uid mode no uid switch is available, so it
+/// stays PID 1's identity — which still matches the daemon's uid there.
+pub(crate) fn cli_credentials(single_uid: bool) -> Credentials {
+    child_credentials(single_uid, TAILSCALED_CREDS)
+}
+
+/// The staged authkey's mode: owner-only unless the CLI runs under the
+/// daemon's uid, in which case the tailscale group must be able to read it.
+fn authkey_mode(single_uid: bool) -> u32 {
+    if single_uid { 0o600 } else { 0o640 }
+}
 
 /// Spawn tailscaled under its dedicated UID in its own process group, with
 /// an allow-listed env and (TUN mode only) NET_ADMIN/NET_RAW; userspace mode
@@ -57,13 +74,15 @@ pub fn spawn_tailscaled(
 }
 
 /// Run `tailscale up` under a hard timeout; failure means the caller must
-/// refuse to boot the vault. An authkey is staged to a 0600 file and passed
-/// as `--auth-key=file:` so the key never reaches argv; restored state needs none.
+/// refuse to boot the vault. An authkey is staged to a 0600 file (0640
+/// group-tailscale when the CLI runs as the daemon's uid) and passed as
+/// `--auth-key=file:` so the key never reaches argv; restored state needs none.
 pub fn tailscale_up(
     authkey: Option<&str>,
     hostname: &str,
     socket: &str,
     timeout: Duration,
+    single_uid: bool,
     abort: impl Fn() -> bool,
 ) -> bool {
     let key_file = match authkey {
@@ -82,6 +101,34 @@ pub fn tailscale_up(
                 log::err("tailscale up: cannot write authkey file; skipping authentication");
                 return false;
             }
+            let mode = authkey_mode(single_uid);
+            if let Err(e) = file.set_mode(mode) {
+                log::err(&format!(
+                    "tailscale up: cannot set the authkey file mode to {mode:04o}: {e}"
+                ));
+                return false;
+            }
+            if !single_uid {
+                use std::os::unix::fs::MetadataExt;
+                match file.file().metadata() {
+                    Ok(meta) if meta.gid() == TAILSCALE_GID => {}
+                    Ok(meta) => {
+                        log::err(&format!(
+                            "tailscale up: staged authkey has gid {}, expected {}; \
+                             is /state setgid?",
+                            meta.gid(),
+                            TAILSCALE_GID
+                        ));
+                        return false;
+                    }
+                    Err(e) => {
+                        log::err(&format!(
+                            "tailscale up: cannot stat the staged authkey: {e}"
+                        ));
+                        return false;
+                    }
+                }
+            }
             Some(file)
         }
         None => None,
@@ -93,8 +140,14 @@ pub fn tailscale_up(
         args.push(&auth_flag);
     }
     args.extend(["--hostname", hostname, "--accept-dns=false"]);
-    let ok = run_bounded(timeout, TAILSCALE, &args, abort);
-    drop(key_file); // unlink the authkey (0600 staging contract)
+    let ok = run_bounded_as(
+        cli_credentials(single_uid),
+        timeout,
+        TAILSCALE,
+        &args,
+        abort,
+    );
+    drop(key_file); // unlink the authkey after the child exits
     ok
 }
 
@@ -106,14 +159,17 @@ pub fn tailscale_serve(
     service: Option<&str>,
     socket: &str,
     timeout: Duration,
+    single_uid: bool,
     abort: &impl Fn() -> bool,
 ) -> bool {
+    let creds = cli_credentials(single_uid);
     let deadline = Instant::now() + timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
     if let Some(svc) = service
         && !remaining().is_zero()
     {
-        let _ = run_bounded(
+        let _ = run_bounded_as(
+            creds,
             remaining(),
             TAILSCALE,
             &["--socket", socket, "serve", "clear", svc],
@@ -129,7 +185,7 @@ pub fn tailscale_serve(
     }
     args.push("--https=443");
     args.push(&target);
-    if remaining().is_zero() || !run_bounded(remaining(), TAILSCALE, &args, abort) {
+    if remaining().is_zero() || !run_bounded_as(creds, remaining(), TAILSCALE, &args, abort) {
         return false;
     }
     // Readiness: `serve status` must show the configured target. One
@@ -139,7 +195,8 @@ pub fn tailscale_serve(
         if abort() || remaining().is_zero() {
             return false;
         }
-        let status = run_bounded_capture(
+        let status = run_bounded_capture_as(
+            creds,
             remaining(),
             TAILSCALE,
             &["--socket", socket, "serve", "status", "--json"],
@@ -163,8 +220,29 @@ fn serve_status_has(status: &str, target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Serve-status readiness parsing tests.
+    //! Serve-status readiness and CLI identity tests.
     use super::*;
+
+    /// The CLI runs as the daemon's uid in the default mode, which is what
+    /// Tailscale's LocalAPI accepts for writes; single-uid mode keeps PID 1's
+    /// identity because no uid switch is available.
+    #[test]
+    fn the_cli_runs_as_the_daemon_unless_single_uid() {
+        let dedicated = cli_credentials(false);
+        assert_eq!(dedicated.uid, TAILSCALED_UID);
+        assert_eq!(dedicated.gid, TAILSCALE_GID);
+        let single = cli_credentials(true);
+        assert_eq!(single.uid, nix::unistd::geteuid().as_raw());
+        assert_eq!(single.gid, nix::unistd::getegid().as_raw());
+    }
+
+    /// The staged authkey is group-readable only when the CLI changes uid;
+    /// in single-uid mode the CLI already owns the file at 0600.
+    #[test]
+    fn the_staged_authkey_is_group_readable_only_for_a_dedicated_cli() {
+        assert_eq!(authkey_mode(false), 0o640);
+        assert_eq!(authkey_mode(true), 0o600);
+    }
 
     /// The readiness check matches the configured target anywhere in the
     /// status payload, and rejects a payload without it.

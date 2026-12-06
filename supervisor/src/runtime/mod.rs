@@ -29,8 +29,8 @@ pub use migrate::migrate_layout;
 pub use process::{
     Credentials, EnvGrant, Gone, Handle, POLL, TERM_GRACE, TUN_CAPS, apply_env, caps_are_empty,
     child_credentials, exit_code, install_signal_handlers, join_tailscale_group, reap_until_gone,
-    run_bounded, run_bounded_capture, shutdown, signal_child, spawn, spawn_as, spawn_as_with_caps,
-    start_vw, stopping, take_stop,
+    run_bounded_as, run_bounded_capture_as, shutdown, signal_child, spawn, spawn_as,
+    spawn_as_with_caps, start_vw, stopping, take_stop,
 };
 pub(crate) use services::{TAILSCALED_CREDS, VAULT_CREDENTIALS};
 pub use services::{run_vaultwarden, spawn_tailscaled, tailscale_serve, tailscale_up};

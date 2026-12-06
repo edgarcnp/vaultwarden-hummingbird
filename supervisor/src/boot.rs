@@ -183,6 +183,7 @@ impl Boot {
                     &self.cfg.hostname,
                     &self.cfg.socket,
                     AUTH_TIMEOUT,
+                    self.cfg.single_uid,
                     stopping,
                 ) {
                     if take_stop() {
@@ -218,6 +219,7 @@ impl Boot {
                     self.cfg.service.as_deref(),
                     &self.cfg.socket,
                     SERVE_TIMEOUT,
+                    self.cfg.single_uid,
                     &stopping,
                 ) {
                     if take_stop() {

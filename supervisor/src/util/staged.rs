@@ -9,7 +9,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One staged file; the on-disk name dies with this handle.
@@ -50,6 +50,14 @@ impl StagedFile {
     /// The underlying handle (seek, read back, or duplicate for stdio).
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Set the file's mode on the open handle, without re-resolving the
+    /// path. Used to hand the authkey to a group reader when the CLI runs
+    /// under another uid.
+    pub fn set_mode(&self, mode: u32) -> std::io::Result<()> {
+        self.file
+            .set_permissions(std::fs::Permissions::from_mode(mode))
     }
 
     /// Write bytes and fsync; a partial write removes the file
@@ -117,6 +125,24 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         f.write_all(b"payload").expect("written");
         assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "payload");
+        let path = f.path().to_string();
+        drop(f);
+        assert!(!std::path::Path::new(&path).exists(), "removed on drop");
+    }
+
+    /// The mode can be widened for a group reader after the secret is
+    /// written; the content is unchanged and the file still unlinks on drop.
+    #[test]
+    fn staged_file_mode_can_be_widened_for_a_group_reader() {
+        let mut f = StagedFile::create("vw-staged-mode").expect("created");
+        f.write_all(b"key").expect("written");
+        f.set_mode(0o640).expect("chmod");
+        let mode = std::fs::metadata(f.path())
+            .expect("exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640);
         let path = f.path().to_string();
         drop(f);
         assert!(!std::path::Path::new(&path).exists(), "removed on drop");

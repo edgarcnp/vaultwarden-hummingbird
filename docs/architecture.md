@@ -25,7 +25,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | supervisor (PID 1) | `65532:65532` | `tailscale` (`65531`) | `SETUID`, `SETGID`, `KILL`, `DAC_READ_SEARCH` | `/state`, `/tmp`; reads `/data` |
 | `tailscaled` | `65531:65531` | `tailscale` (`65531`) | none in userspace mode; `NET_ADMIN` and sometimes `NET_RAW` in TUN mode | `/state/tailscale` |
-| `tailscale` CLI | `65532:65532` | `tailscale` | none | none |
+| `tailscale` CLI | `65531:65531` | `tailscale` (`65531`) | none | `/state/tailscale` |
 | Vaultwarden | `65533:65532` | none | none | `/data` |
 
 The supervisor keeps four capabilities:
@@ -40,6 +40,13 @@ the TUN network pair for tailscaled. The vault's uid is not in the `tailscale`
 group, so it cannot traverse `/state`, reach the LocalAPI socket, or read the
 dotenv file.
 
+The CLI runs as the daemon's uid in the default mode. Tailscale's LocalAPI
+grants write access to the daemon's own uid, so `up` and `serve` need neither
+root nor a configured operator; the same choice keeps the CLI out of the
+supervisor's dotenv and PID 1's environment. In that mode the staged authkey
+is `0640` with the `tailscale` group while the CLI runs, and is unlinked when
+the run ends.
+
 ### Single-uid mode
 
 `SUPERVISOR_SINGLE_UID=true` (process environment only) is the fallback for
@@ -48,8 +55,10 @@ child as `65532:65532`, skips the tailscale group join, and gives `/state` the
 shared group. It cannot call `setgroups`, so it adds no groups; the image's
 user has none, but groups injected by the runtime stay. The isolation described
 above does not apply: the vault can read `/state`, the dotenv file, the
-Tailscale identity, and the LocalAPI socket. TUN mode is refused; userspace
-networking is required. Treat the platform itself as the security boundary. See
+Tailscale identity, and the LocalAPI socket. The CLI also shares the daemon's
+uid, so LocalAPI writes still work without a separate operator. TUN mode is
+refused; userspace networking is required. Treat the platform itself as the
+security boundary. See
 [runtimes without capabilities](operations.md#runtimes-without-capabilities).
 
 ## Volumes and modes
@@ -62,8 +71,8 @@ networking is required. Treat the platform itself as the security boundary. See
 | `/state/tailscale-state` | symlink | — | Points at `/state/tailscale`; used only for `tailscaled --state` |
 
 `/state` is group-traversable but not listable. The vault runs as a different
-uid and is not in the group, so it cannot enter. tailscaled can write only its
-own subtree.
+uid and is not in the group, so it cannot enter. The daemon uid (tailscaled and
+its short-lived CLI) can write only its own subtree.
 
 In single-uid mode the group is `65532` and the vault shares the uid, so it can
 enter `/state`; the modes stay `2710`/`2770`, but they no longer separate the

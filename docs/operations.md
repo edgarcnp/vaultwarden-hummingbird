@@ -46,7 +46,7 @@ could write into.
 
 | Capability | Needed by | Why |
 | --- | --- | --- |
-| `SETUID`, `SETGID` | supervisor | Start `tailscaled` as `65531` and the vault as `65533`. |
+| `SETUID`, `SETGID` | supervisor | Start `tailscaled` and the `tailscale` CLI as `65531`, and the vault as `65533`. |
 | `KILL` | supervisor | Signal children after the uid change. |
 | `DAC_READ_SEARCH` | supervisor | Read tailscaled's `0600` identity and certificate files for state sync. |
 | `NET_ADMIN` | tailscaled, TUN mode only | Create and configure the TUN device. |

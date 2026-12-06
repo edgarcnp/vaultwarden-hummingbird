@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 
-use super::child::{KILL_GRACE, POLL, signal_child, spawn};
+use super::child::{Credentials, KILL_GRACE, POLL, signal_child, spawn_as};
 use super::env::EnvGrant;
 use super::reap::exit_code;
 use crate::util::{StagedFile, log};
@@ -55,7 +55,7 @@ pub fn apply_env(cmd: &mut Command, extra_env: &[(String, String)]) {
         .apply(cmd);
 }
 
-/// Cap on stdout captured by [`run_bounded_capture`]: a listing far beyond
+/// Cap on stdout captured by [`run_bounded_capture_as`]: a listing far beyond
 /// any real bucket is treated as a failed run. Only listings flow through
 /// this path (object names), so megabytes are already extraordinary.
 const CAPTURE_MAX: u64 = 16 * 1024 * 1024;
@@ -64,6 +64,7 @@ const CAPTURE_MAX: u64 = 16 * 1024 * 1024;
 /// for verdict, abort, timeout, or the capture cap, then group-kill on
 /// failure and consume the reaped status. Returns `(success, stdout file)`.
 fn run_bounded_core(
+    creds: Credentials,
     timeout: Duration,
     prog: &str,
     args: &[&str],
@@ -90,7 +91,7 @@ fn run_bounded_core(
         };
     }
     apply_env(&mut cmd, extra_env);
-    let Some(child) = spawn(&mut cmd) else {
+    let Some(child) = spawn_as(&mut cmd, creds) else {
         return (false, None);
     };
     let start = Instant::now();
@@ -135,30 +136,40 @@ fn run_bounded_core(
     (success, cap)
 }
 
-/// Run a child to completion with a hard timeout; kill on expiry. Aborts
-/// early when `abort` fires, so a stop request never waits out a bounded
-/// phase. stdio is inherited so failures stay visible in container logs.
-pub fn run_bounded(timeout: Duration, prog: &str, args: &[&str], abort: impl Fn() -> bool) -> bool {
-    run_bounded_env(timeout, prog, args, &[], abort)
+/// Run a child under explicit credentials to completion with a hard timeout;
+/// kill on expiry. Aborts early when `abort` fires, so a stop request never
+/// waits out a bounded phase. stdio is inherited so failures stay visible in
+/// container logs. The Tailscale CLI uses the daemon's uid so the LocalAPI
+/// accepts its writes.
+pub fn run_bounded_as(
+    creds: Credentials,
+    timeout: Duration,
+    prog: &str,
+    args: &[&str],
+    abort: impl Fn() -> bool,
+) -> bool {
+    run_bounded_env(creds, timeout, prog, args, &[], abort)
 }
 
-/// [`run_bounded`] with extra child env vars (e.g. connection plumbing).
+/// [`run_bounded_as`] with extra child env vars (e.g. connection plumbing).
 /// The child leads its own process group, so expiry/abort kills reach its
 /// descendants, and its env is allow-listed ([`apply_env`]).
 fn run_bounded_env(
+    creds: Credentials,
     timeout: Duration,
     prog: &str,
     args: &[&str],
     extra_env: &[(String, String)],
     abort: impl Fn() -> bool,
 ) -> bool {
-    run_bounded_core(timeout, prog, args, extra_env, abort, false).0
+    run_bounded_core(creds, timeout, prog, args, extra_env, abort, false).0
 }
 
-/// [`run_bounded_env`] capturing stdout; stderr stays inherited. `None` on
+/// [`run_bounded_as`] capturing stdout; stderr stays inherited. `None` on
 /// spawn failure, stop request, timeout, non-zero exit, or oversized output.
 /// Stdout lands in a temp file capped both in-loop and at the final read.
-pub fn run_bounded_capture(
+pub fn run_bounded_capture_as(
+    creds: Credentials,
     timeout: Duration,
     prog: &str,
     args: &[&str],
@@ -167,7 +178,7 @@ pub fn run_bounded_capture(
 ) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let (success, cap) = run_bounded_core(timeout, prog, args, extra_env, abort, true);
+    let (success, cap) = run_bounded_core(creds, timeout, prog, args, extra_env, abort, true);
     if !success {
         return None;
     }
@@ -196,6 +207,35 @@ mod tests {
     //! Bounded-run tests: verdicts, capture, timeout, size cap, env allow-list.
     use super::*;
 
+    /// The same-identity shorthands keep the verdict/capture tests focused;
+    /// [`explicit_credentials_reach_the_child`] exercises `_as` directly.
+    fn run_bounded(timeout: Duration, prog: &str, args: &[&str], abort: impl Fn() -> bool) -> bool {
+        run_bounded_as(
+            Credentials::same_identity(0o022),
+            timeout,
+            prog,
+            args,
+            abort,
+        )
+    }
+
+    fn run_bounded_capture(
+        timeout: Duration,
+        prog: &str,
+        args: &[&str],
+        extra_env: &[(String, String)],
+        abort: impl Fn() -> bool,
+    ) -> Option<String> {
+        run_bounded_capture_as(
+            Credentials::same_identity(0o022),
+            timeout,
+            prog,
+            args,
+            extra_env,
+            abort,
+        )
+    }
+
     /// A child that exits almost instantly still yields its true verdict:
     /// spawn + registration are atomic against the reaper (registry lock
     /// held across both), so the status is delivered, never lost to the
@@ -216,6 +256,24 @@ mod tests {
                 || false
             ));
         }
+    }
+
+    /// Explicit credentials reach the child. Same-identity is testable
+    /// without CAP_SETUID; the daemon-uid path is covered by the CLI
+    /// credential decision and the image isolation probe.
+    #[test]
+    fn explicit_credentials_reach_the_child() {
+        let creds = Credentials::same_identity(0o022);
+        let out = run_bounded_capture_as(
+            creds,
+            Duration::from_secs(10),
+            "/bin/sh",
+            &["-c", "id -u"],
+            &[],
+            || false,
+        )
+        .expect("ran");
+        assert_eq!(out.trim(), nix::unistd::geteuid().as_raw().to_string());
     }
 
     /// Captured stdout comes back verbatim on success; stderr stays out.
