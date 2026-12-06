@@ -98,11 +98,13 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
         }
     };
     // A rebuilt manifest must cover everything already in the bucket, or
-    // publishing it would orphan the files it omits. When the bucket holds
-    // synced files missing locally, or the listing itself fails, the
-    // supervisor cannot prove completeness. It must not write mutable
-    // path keys in that state: a changed local file could overwrite a newer
-    // bucket copy. Skip the push until a complete pull/manifest exists.
+    // publishing it would orphan the files it omits. A content-addressed
+    // object is covered only when the local bytes hash to its key; a legacy
+    // path key is size-checked. When a synced file is not covered, or the
+    // listing itself fails, the supervisor cannot prove completeness. It
+    // must not write mutable path keys in that state: a changed local file
+    // could overwrite a newer bucket copy. Skip the push until a complete
+    // pull/manifest exists.
     let (mut tombstones, tombstones_trusted) = match load_tombstones(&client, cfg, &abort) {
         Ok(Some(tombstones)) => (tombstones, true),
         Ok(None) => (Tombstones::default(), true),
@@ -119,9 +121,9 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
             Some(missing) if missing.is_empty() => {}
             Some(missing) => {
                 log::err(&format!(
-                    "state sync: the bucket holds {} file(s) not present locally; refusing \
-                     to push until they are restored (a path-key write could overwrite a \
-                     newer copy)",
+                    "state sync: the bucket holds {} file(s) not provably covered by \
+                     local content; refusing to push until they are restored (a \
+                     path-key write could overwrite a newer copy)",
                     missing.len()
                 ));
                 return false;
@@ -418,11 +420,24 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
             }
         }
     }
+    // A rebuilt manifest is derived from local content alone. While any
+    // restore path is still blocked, publishing it would omit that path's
+    // bucket object, letting a later stale upload and GC delete the copy the
+    // rebuild could not prove. Wait for a complete pull instead.
+    let rebuild_blocked = !manifest_loaded && !incomplete.is_empty();
+    if rebuild_blocked && (pushed > 0 || manifest_dirty) {
+        log::err(&format!(
+            "state sync: refusing to publish a rebuilt manifest while {} restore \
+             block(s) are recorded; a complete pull must resolve them first",
+            incomplete.len()
+        ));
+        failed = true;
+    }
     // Only a manifest known to be durable may drive GC: if a new object
     // was uploaded but the manifest write failed, the bucket still names
     // the previous object and deleting it would destroy the usable copy.
     let mut manifest_committed = manifest_loaded && pushed == 0 && !manifest_dirty;
-    if pushed > 0 || manifest_dirty {
+    if !rebuild_blocked && (pushed > 0 || manifest_dirty) {
         match store_manifest(&client, cfg, &manifest, &abort) {
             Ok(()) => {
                 manifest_committed = true;

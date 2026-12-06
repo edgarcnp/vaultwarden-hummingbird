@@ -332,6 +332,36 @@ fn choose_newest_orders_parsed_instants_not_strings() {
         .into_iter(),
     );
     assert!(!chosen.contains_key("a"), "unparseable must be skipped");
+    // Fractional seconds order below the second boundary; a zero fraction is
+    // the same instant, not a later one.
+    let chosen = choose_newest(
+        [
+            (
+                "a".to_string(),
+                version("late", "2026-01-01T00:00:00.000000002Z"),
+            ),
+            (
+                "a".to_string(),
+                version("early", "2026-01-01T00:00:00.000000001Z"),
+            ),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(chosen.get("a").unwrap().sha256, "late");
+    let chosen = choose_newest(
+        [
+            ("a".to_string(), version("plain", "2026-01-01T00:00:00Z")),
+            (
+                "a".to_string(),
+                version("fraction", "2026-01-01T00:00:00.000Z"),
+            ),
+        ]
+        .into_iter(),
+    );
+    assert!(
+        !chosen.contains_key("a"),
+        "equal instants at different precision must be skipped"
+    );
 }
 
 #[test]

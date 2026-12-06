@@ -46,7 +46,11 @@ P/<path>                       legacy layout, read on a miss
 The manifest is a `v1` text file. Each line is `<sha256> <size> <relative
 path>`. It is the bucket-side authority for what the last push contained. A
 missing manifest means a legacy bucket: the listing is authoritative and files
-are size-checked only until the first push writes a manifest.
+are size-checked only until the first push writes a manifest. If the manifest
+is missing or unreadable, a push rebuilds it only after proving the listing is
+covered by local content: content-addressed objects by SHA-256, legacy path
+keys by size. A rebuild is also deferred while an incomplete-restore block is
+recorded, so a blocked path cannot be omitted from the new manifest.
 
 Objects are immutable by construction. A changed file gets a new key, so an
 interrupted push can never overwrite the copy the previous manifest names.
@@ -123,7 +127,10 @@ deleting bucket data.
 
 A push is refused while the bucket cannot be proven complete, for example
 after a partial restore. The fallback path-key layout is never written in that
-state, because it could overwrite a newer bucket copy.
+state, because it could overwrite a newer bucket copy. A manifest rebuild is
+published only when every bucket object is covered locally and no restore
+block remains; otherwise the push leaves any new objects unreferenced and
+retries after a complete restore.
 
 ## Limits
 

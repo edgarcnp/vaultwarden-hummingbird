@@ -234,9 +234,14 @@ fn choose_newest(versions: impl Iterator<Item = (String, Version)>) -> BTreeMap<
     chosen
 }
 
-/// Bucket-relative synced files that are not present locally, over the
-/// whole prefix (both layouts). `None` = the listing failed, which the
-/// caller treats as "cannot prove completeness".
+/// Bucket-relative synced files whose bucket content is not provably
+/// covered locally, over the whole prefix (both layouts). A content-addressed
+/// object is covered only when the local bytes hash to the SHA-256 in its key;
+/// a legacy path key is covered when the local regular file has the listed
+/// size, because the key carries no hash. Only the newest content-addressed
+/// version of a file matters: an older object is superseded by the rebuild.
+/// `None` = the listing failed, which the caller treats as "cannot prove
+/// completeness".
 pub(super) fn remote_only_files(
     client: &Client,
     cfg: &SyncConfig,
@@ -245,29 +250,98 @@ pub(super) fn remote_only_files(
     abort: &impl Fn() -> bool,
 ) -> Option<Vec<String>> {
     let listed = client.list(cfg.prefix(), abort).ok()?;
+    let mut objects: BTreeMap<String, Vec<Version>> = BTreeMap::new();
+    let mut legacy: BTreeMap<String, u64> = BTreeMap::new();
     let mut missing = Vec::new();
     for item in &listed {
-        let rel = match split_object_key(&item.key, cfg.prefix()) {
-            Some((rel, _)) => rel,
-            None => match item.key.strip_prefix(cfg.prefix()) {
-                Some(rel) => rel,
-                None => continue,
-            },
+        if abort() {
+            return None;
+        }
+        let Some(rest) = item.key.strip_prefix(cfg.prefix()) else {
+            continue;
         };
-        if rel == MANIFEST_NAME
-            || rel == TOMBSTONES_NAME
-            || tombstones.contains(rel)
-            || !is_synced_file(rel, cfg.state_file.as_deref())
-        {
+        if rest == MANIFEST_NAME || rest == TOMBSTONES_NAME {
             continue;
         }
-        if !local_present(&roots.local(rel, cfg.state_file.as_deref())) {
-            missing.push(rel.to_string());
+        if let Some((rel, sha256)) = split_object_key(&item.key, cfg.prefix()) {
+            if tombstones.contains(rel) || !is_synced_file(rel, cfg.state_file.as_deref()) {
+                continue;
+            }
+            objects.entry(rel.to_string()).or_default().push(Version {
+                sha256: sha256.to_string(),
+                size: item.size,
+                last_modified: item.last_modified.clone(),
+            });
+            continue;
+        }
+        // A malformed content-addressed key cannot be attributed to a
+        // synced path, so this pass cannot prove what it covers.
+        if rest.starts_with("objects/") {
+            missing.push(rest.to_string());
+            continue;
+        }
+        if tombstones.contains(rest) || !is_synced_file(rest, cfg.state_file.as_deref()) {
+            continue;
+        }
+        legacy.insert(rest.to_string(), item.size);
+    }
+    // The rebuild names the content the local volume holds. Only the newest
+    // bucket version has to match: an older object is superseded, and a
+    // version whose stamps cannot be ordered is not proof of anything.
+    let rels: Vec<String> = objects.keys().cloned().collect();
+    let chosen = choose_newest(objects.into_iter().flat_map(|(rel, versions)| {
+        versions
+            .into_iter()
+            .map(move |version| (rel.clone(), version))
+    }));
+    for rel in rels {
+        match chosen.get(&rel) {
+            Some(version)
+                if local_object_matches(roots, cfg, &rel, version.size, &version.sha256) => {}
+            _ => missing.push(rel),
+        }
+    }
+    for (rel, size) in legacy {
+        if !local_size_matches(roots, cfg, &rel, size) {
+            missing.push(rel);
         }
     }
     missing.sort();
     missing.dedup();
     Some(missing)
+}
+
+/// Whether the local copy is a regular file of `size` bytes whose SHA-256 is
+/// `sha256`. Opened without following a symlink in any component: a link is
+/// not proof that the bucket's bytes are on this volume.
+fn local_object_matches(
+    roots: &Roots,
+    cfg: &SyncConfig,
+    rel: &str,
+    size: u64,
+    sha256: &str,
+) -> bool {
+    let root = roots.local_root(rel, cfg.state_file.as_deref());
+    let Ok(mut file) = crate::util::fs::open_under(&root, rel) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == size
+        && crate::util::hash::sha256_reader(&mut file).is_ok_and(|hash| hash == sha256)
+}
+
+/// Whether a legacy path key is covered locally. Without a hash in the key,
+/// the listed size is the only evidence available.
+fn local_size_matches(roots: &Roots, cfg: &SyncConfig, rel: &str, size: u64) -> bool {
+    let root = roots.local_root(rel, cfg.state_file.as_deref());
+    let Ok(file) = crate::util::fs::open_under(&root, rel) else {
+        return false;
+    };
+    file.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
 }
 
 /// Recover objects the manifest does not name and note referenced objects the
