@@ -151,8 +151,10 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     // bucket). They are never treated as deletions, and the push side
     // refuses to replace or tombstone them.
     let incomplete = read_incomplete(&roots.state, cfg);
-    let critical_incomplete =
-        incomplete.contains(CRITICAL_SENTINEL) || incomplete.iter().any(|rel| !is_bulk(rel));
+    let critical_incomplete = incomplete.contains(CRITICAL_SENTINEL)
+        || incomplete
+            .iter()
+            .any(|rel| rel.as_str() != BULK_SENTINEL && !is_bulk(rel));
     let bulk_incomplete = incomplete.contains(BULK_SENTINEL);
     // Deletion lifecycle. A tombstone only follows a day of consistent
     // absence, and a batch that could be a lost volume is refused.
