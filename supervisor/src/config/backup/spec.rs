@@ -40,10 +40,19 @@ impl DbBackupConfig {
         format!("{}db/", self.sync.prefix())
     }
 
-    /// A short stable key for this (database, remote, endpoint) identity.
-    /// Sidecars are per identity, so switching any of them cannot inherit
-    /// a stale lineage or unchanged-dump record.
+    /// A short stable key for this (database, bucket/prefix/endpoint)
+    /// identity. Sidecars are per identity, so switching any of them cannot
+    /// inherit a stale lineage or unchanged-dump record. The remote label is
+    /// documentation and is ignored, matching [`SyncConfig::identity`].
     pub fn sidecar_key(&self) -> String {
+        let identity = format!("{}\0{}", self.db_path, self.sync.identity());
+        crate::util::hash::sha256_bytes(identity.as_bytes())[..16].to_string()
+    }
+
+    /// The key used before the remote label was excluded. Read once as a
+    /// migration fallback so an upgrade does not orphan the lineage record
+    /// and jam backups until an adoption.
+    pub fn legacy_sidecar_key(&self) -> String {
         let identity = format!(
             "{}\0{}\0{}",
             self.db_path, self.sync.remote, self.sync.target.endpoint
@@ -108,5 +117,21 @@ mod tests {
             cfg("/data/db.sqlite3", "r2:vw", "https://other.example.invalid").sidecar_key()
         );
         assert_eq!(base.sidecar_key(), base.sidecar_key());
+    }
+
+    /// The remote label is documentation (`r2:` vs `s3:`); it must not
+    /// fork the lineage/unchanged sidecars for the same bucket.
+    #[test]
+    fn sidecar_identity_ignores_the_remote_label() {
+        let r2 = cfg("/data/db.sqlite3", "r2:vw", "https://s3.example.invalid");
+        let s3 = cfg("/data/db.sqlite3", "s3:vw", "https://s3.example.invalid");
+        assert_eq!(r2.sidecar_key(), s3.sidecar_key());
+
+        let other_prefix = cfg(
+            "/data/db.sqlite3",
+            "r2:vw/other",
+            "https://s3.example.invalid",
+        );
+        assert_ne!(r2.sidecar_key(), other_prefix.sidecar_key());
     }
 }

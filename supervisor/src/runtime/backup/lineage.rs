@@ -49,17 +49,44 @@ pub(super) enum Known {
 ///
 /// Only a missing keyed file falls back to the legacy record; a symlink,
 /// directory, or unreadable file at the keyed name yields `None`.
+#[cfg(test)]
 pub(super) fn read(state_dir: &str, key: &str) -> Option<Known> {
+    read_with_legacy(state_dir, key, None)
+}
+
+/// [`read`] with one extra fallback: the key this identity used before the
+/// remote label was excluded. A missing new-keyed file is checked against
+/// that old-keyed file once, so upgrading does not orphan a deployment's
+/// lineage; the next write uses the new key. As with every fallback, only a
+/// *missing* file qualifies — anything else at the name is unusable, never
+/// silently skipped to an older record.
+pub(super) fn read_with_legacy(
+    state_dir: &str,
+    key: &str,
+    legacy_key: Option<&str>,
+) -> Option<Known> {
     // The sidecar is a generation or a legacy object name; 1 KiB is ample.
     // A symlink, directory, or oversized/corrupt file is "no usable
-    // lineage". Only a missing keyed file falls back to the legacy record:
+    // lineage". Only a missing keyed file falls back to the older records:
     // anything else at the keyed name must not silently adopt stale
-    // lineage (the same rule as the pre-keying fallback below).
+    // lineage.
     let keyed = sidecar_path(state_dir, key);
     let path = match std::fs::symlink_metadata(&keyed) {
         Ok(meta) if meta.file_type().is_file() => keyed,
         Ok(_) => return None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy_path(state_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(legacy_key) = legacy_key {
+                let old = sidecar_path(state_dir, legacy_key);
+                match std::fs::symlink_metadata(&old) {
+                    Ok(meta) if meta.file_type().is_file() => old,
+                    Ok(_) => return None,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy_path(state_dir),
+                    Err(_) => return None,
+                }
+            } else {
+                legacy_path(state_dir)
+            }
+        }
         Err(_) => return None,
     };
     let text = read_capped(&path, 1024).ok()?;
@@ -182,6 +209,29 @@ mod tests {
         assert!(matches!(read(&dir, "aabb"), Some(Known::Generation(9))));
         write(&dir, "aabb", 10);
         assert!(matches!(read(&dir, "aabb"), Some(Known::Generation(10))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sidecar key changed to ignore the remote label. An existing
+    /// deployment's record must still be found once under the old key,
+    /// then the next write uses the new key and the old file stops
+    /// mattering.
+    #[test]
+    fn the_old_sidecar_key_is_adopted_once() {
+        let dir = scratch("oldkey");
+        write(&dir, "oldkey", 9);
+        assert!(matches!(
+            read_with_legacy(&dir, "newkey", Some("oldkey")),
+            Some(Known::Generation(9))
+        ));
+        // A new-keyed record always wins over the old key.
+        write(&dir, "newkey", 11);
+        assert!(matches!(
+            read_with_legacy(&dir, "newkey", Some("oldkey")),
+            Some(Known::Generation(11))
+        ));
+        // Without the fallback the old name is not consulted.
+        assert!(read(&dir, "otherkey").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

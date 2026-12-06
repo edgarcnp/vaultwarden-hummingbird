@@ -13,7 +13,10 @@ It stores:
 - attachments (`attachments/**`) and Sends (`sends/**`).
 
 It does not store the SQLite database; [backups](backup.md) cover that. It also
-does not store the dotenv file, backup sidecars, or the local hash cache.
+does not store the dotenv file, backup sidecars, or the local hash cache. Local
+tombstone, repair, and hash-cache sidecars are keyed by the bucket, prefix, and
+endpoint, so pointing the same `/state` volume at a different bucket starts
+clean instead of inheriting another bucket's deletion timers or hashes.
 
 Configure it with `SUPERVISOR_S3_*`; see
 [configuration](configuration.md#s3-state-sync).

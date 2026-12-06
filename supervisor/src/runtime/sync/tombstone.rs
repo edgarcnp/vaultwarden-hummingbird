@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config::SyncConfig;
 use crate::util::fs::{read_capped, write_atomic};
 use crate::util::log;
 
@@ -159,16 +160,22 @@ pub(super) struct Missing {
 }
 
 impl Missing {
-    /// The sidecar's path under the supervisor state directory.
-    fn path(state_dir: &str) -> PathBuf {
-        Path::new(state_dir).join(".sync-missing")
+    /// The sidecar's path under the supervisor state directory, scoped to
+    /// the remote identity. Switching buckets must not reuse another
+    /// bucket's first-seen timers: a path already absent for a day could
+    /// otherwise be tombstoned in the new bucket on the first push.
+    fn path(state_dir: &str, cfg: &SyncConfig) -> PathBuf {
+        Path::new(state_dir).join(cfg.sidecar_name("sync-missing"))
     }
 
     /// Load the sidecar; an unreadable file is empty and malformed lines are
     /// skipped.
-    pub(super) fn load(state_dir: &str) -> Self {
-        let text = read_capped(&Self::path(state_dir).to_string_lossy(), 16 * 1024 * 1024)
-            .unwrap_or_default();
+    pub(super) fn load(state_dir: &str, cfg: &SyncConfig) -> Self {
+        let text = read_capped(
+            &Self::path(state_dir, cfg).to_string_lossy(),
+            16 * 1024 * 1024,
+        )
+        .unwrap_or_default();
         let mut entries = BTreeMap::new();
         for line in text.lines() {
             let mut parts = line.splitn(2, ' ');
@@ -186,8 +193,8 @@ impl Missing {
     }
 
     /// Persist the sidecar at 0600, removing it when nothing is pending.
-    pub(super) fn save(&self, state_dir: &str) {
-        let path = Self::path(state_dir);
+    pub(super) fn save(&self, state_dir: &str, cfg: &SyncConfig) {
+        let path = Self::path(state_dir, cfg);
         if self.entries.is_empty() {
             let _ = std::fs::remove_file(&path);
             return;
@@ -321,12 +328,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.to_string_lossy().into_owned();
+        let cfg = SyncConfig::new(
+            "r2:vw".into(),
+            "id".into(),
+            "secret".into(),
+            "https://s3.example.invalid".into(),
+            Duration::from_secs(60),
+        )
+        .expect("valid test remote");
         let mut missing = Missing::default();
         missing.observe(&["a".into()].into_iter().collect(), 42);
-        missing.save(&state);
-        assert_eq!(Missing::load(&state), missing);
+        missing.save(&state, &cfg);
+        assert_eq!(Missing::load(&state, &cfg), missing);
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(Missing::path(&state))
+        let mode = std::fs::metadata(Missing::path(&state, &cfg))
             .unwrap()
             .permissions()
             .mode()

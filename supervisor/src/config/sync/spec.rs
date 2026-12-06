@@ -90,6 +90,31 @@ impl SyncConfig {
         &self.target.prefix
     }
 
+    /// The bucket-addressing identity shared by every local sidecar:
+    /// bucket, normalized prefix, and endpoint origin. The remote label
+    /// (`r2:`, `s3:`, …) is documentation and is deliberately excluded,
+    /// so relabeling the same bucket does not fork the sidecars.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.target.bucket,
+            self.target.prefix,
+            self.target.endpoint.origin().ascii_serialization()
+        )
+    }
+
+    /// A short stable key for [`Self::identity`].
+    pub fn identity_key(&self) -> String {
+        crate::util::hash::sha256_bytes(self.identity().as_bytes())[..16].to_string()
+    }
+
+    /// A local sidecar name scoped to this identity, e.g.
+    /// `.sync-cache-<key>`. A sidecar written for a different bucket,
+    /// prefix, or endpoint is ignored rather than inherited.
+    pub fn sidecar_name(&self, kind: &str) -> String {
+        format!(".{kind}-{}", self.identity_key())
+    }
+
     /// Permit plaintext HTTP to a non-loopback endpoint (opt-in).
     pub fn set_allow_http(&mut self, allow: bool) {
         self.target.allow_http = allow;
@@ -315,5 +340,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// One identity for every sidecar: bucket, normalized prefix, and
+    /// endpoint origin. The label is documentation and is ignored.
+    #[test]
+    fn sidecar_identity_is_bucket_prefix_and_endpoint() {
+        let base = SyncConfig::new(
+            "r2:vw-state".into(),
+            "id".into(),
+            "secret".into(),
+            "https://s3.example.invalid".into(),
+            Duration::from_secs(60),
+        )
+        .expect("valid config");
+        let relabeled = SyncConfig::new(
+            "s3:vw-state".into(),
+            "id".into(),
+            "secret".into(),
+            "https://s3.example.invalid".into(),
+            Duration::from_secs(60),
+        )
+        .expect("valid config");
+        assert_eq!(base.identity_key(), relabeled.identity_key());
+        assert_eq!(
+            base.sidecar_name("sync-cache"),
+            format!(".sync-cache-{}", base.identity_key())
+        );
+
+        for (remote, endpoint) in [
+            ("r2:other", "https://s3.example.invalid"),
+            ("r2:vw-state/prefix", "https://s3.example.invalid"),
+            ("r2:vw-state", "https://other.example.invalid"),
+        ] {
+            let other = SyncConfig::new(
+                remote.into(),
+                "id".into(),
+                "secret".into(),
+                endpoint.into(),
+                Duration::from_secs(60),
+            )
+            .expect("valid config");
+            assert_ne!(
+                base.identity_key(),
+                other.identity_key(),
+                "{remote} at {endpoint} must be a different identity"
+            );
+        }
     }
 }

@@ -140,13 +140,16 @@ fn a_missing_bucket_object_is_repaired_by_the_next_push() {
     // Boot: the manifest names rsa_key; the bucket holds no such object.
     assert!(restore_state_at(&Roots::one(&root), &cfg, || false));
     assert!(
-        read_repair(&root).contains("rsa_key"),
+        read_repair(&root, &cfg).contains("rsa_key"),
         "a repairable file is recorded"
     );
 
     // Push: the repair bypasses the manifest match and re-uploads.
     assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
-    assert!(read_repair(&root).is_empty(), "the repair is consumed");
+    assert!(
+        read_repair(&root, &cfg).is_empty(),
+        "the repair is consumed"
+    );
     let seen = seen.lock().unwrap().clone();
     assert!(
         seen.iter()

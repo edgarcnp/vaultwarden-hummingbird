@@ -193,7 +193,7 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
             .filter(|rel| is_deletable(rel))
             .cloned()
             .collect();
-        let mut tracker = Missing::load(&roots.state.to_string_lossy());
+        let mut tracker = Missing::load(&roots.state.to_string_lossy(), cfg);
         tracker.observe(&missing, now);
         let expired: Vec<String> = tracker
             .expired(now)
@@ -247,11 +247,11 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
                 }
             }
         }
-        tracker.save(&roots.state.to_string_lossy());
+        tracker.save(&roots.state.to_string_lossy(), cfg);
     }
 
-    let mut repair = read_repair(&roots.state);
-    let mut cache = Cache::load(&roots.state);
+    let mut repair = read_repair(&roots.state, cfg);
+    let mut cache = Cache::load(&roots.state, cfg);
     let mut pushed = 0usize;
     for rel in &files {
         if abort() {
@@ -414,8 +414,8 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     // re-upload) and record the rest for the next push.
     let present: BTreeSet<&String> = files.iter().collect();
     repair.retain(|rel| present.contains(rel));
-    write_repair(&roots.state, &repair);
-    cache.save(&roots.state);
+    write_repair(&roots.state, cfg, &repair);
+    cache.save(&roots.state, cfg);
     !failed
 }
 

@@ -9,17 +9,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::config::SyncConfig;
 use crate::util::fs::{read_capped, write_atomic};
 
 /// On the supervisor state root, outside the synced set (the allowlist
-/// enumerates concrete paths, and a dotfile is not one of them).
-const CACHE_NAME: &str = ".sync-cache";
+/// enumerates concrete paths, and a dotfile is not one of them). The name is
+/// scoped to the remote identity so a bucket switch cannot reuse hashes
+/// recorded against another bucket's manifest.
+const CACHE_KIND: &str = "sync-cache";
 /// A corrupt/hostile cache must not exhaust PID 1's memory.
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The cache file's path under the supervisor state root.
-fn cache_path(root: &Path) -> PathBuf {
-    root.join(CACHE_NAME)
+fn cache_path(root: &Path, cfg: &SyncConfig) -> PathBuf {
+    root.join(cfg.sidecar_name(CACHE_KIND))
 }
 
 /// One remembered file identity: its content hash plus the metadata that
@@ -49,8 +52,8 @@ impl Cache {
     /// Load the cache; any problem (missing, unreadable, malformed, an
     /// older format) just yields an empty cache — the next push hashes and
     /// rewrites it.
-    pub(super) fn load(root: &Path) -> Self {
-        let path = cache_path(root);
+    pub(super) fn load(root: &Path, cfg: &SyncConfig) -> Self {
+        let path = cache_path(root, cfg);
         read_capped(&path.to_string_lossy(), MAX_CACHE_BYTES)
             .map(|text| Self::parse(&text))
             .unwrap_or_default()
@@ -127,7 +130,7 @@ impl Cache {
     /// Persist the cache. Best-effort: a failed write only means the next
     /// push re-hashes. Atomic and 0600: a symlink at the cache path is
     /// replaced, never followed.
-    pub(super) fn save(&self, root: &Path) {
+    pub(super) fn save(&self, root: &Path, cfg: &SyncConfig) {
         if !self.dirty {
             return;
         }
@@ -138,7 +141,7 @@ impl Cache {
                 cached.sha256, cached.size, cached.mtime, cached.ctime, rel
             ));
         }
-        let path = cache_path(root);
+        let path = cache_path(root, cfg);
         if let Err(e) = write_atomic(&path.to_string_lossy(), out.as_bytes(), 0o600) {
             crate::util::log::err(&format!(
                 "state sync: cannot save the hash cache {} ({e})",

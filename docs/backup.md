@@ -69,8 +69,9 @@ an orphan.
 
 An unchanged database is not re-uploaded. A 64-byte sidecar on `/state`
 (`db-backups-<key>.last`) remembers the last pushed dump's SHA-256, keyed by the
-database, remote, and endpoint. Switching any of them starts clean. If the
-sidecar is missing or unreadable, the dump is uploaded normally.
+database, bucket, prefix, and endpoint. The remote label (`r2:`, `s3:`) is
+documentation and does not affect the key. Switching any real part starts
+clean. If the sidecar is missing or unreadable, the dump is uploaded normally.
 
 ## Restore
 

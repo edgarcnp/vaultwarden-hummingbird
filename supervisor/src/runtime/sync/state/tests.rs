@@ -295,15 +295,16 @@ fn repair_list_round_trips_and_removes_empties() {
     let root = std::env::temp_dir().join(format!("vw-sup-rep-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
+    let cfg = sync_cfg("http://127.0.0.1:1");
     let repairs: BTreeSet<String> = ["rsa_key", "attachments/with space"]
         .map(String::from)
         .into_iter()
         .collect();
-    write_repair(&root, &repairs);
-    assert_eq!(read_repair(&root), repairs);
-    write_repair(&root, &BTreeSet::new());
-    assert!(read_repair(&root).is_empty());
-    assert!(!repair_path(&root).exists());
+    write_repair(&root, &cfg, &repairs);
+    assert_eq!(read_repair(&root, &cfg), repairs);
+    write_repair(&root, &cfg, &BTreeSet::new());
+    assert!(read_repair(&root, &cfg).is_empty());
+    assert!(!repair_path(&root, &cfg).exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -413,7 +414,6 @@ fn a_deleted_file_becomes_a_tombstone_after_the_grace() {
     let sha_key = sha256_file(root.join("rsa_key").to_str().unwrap()).unwrap();
     let gone = "a".repeat(64);
     let manifest = format!("v1\n{gone} 3 attachments/gone\n{sha_key} 3 rsa_key\n");
-    std::fs::write(root.join(".sync-missing"), b"0 attachments/gone\n").unwrap();
     let (endpoint, reqs) = fake_bucket_capturing(move |line| {
         let path = req_path(line);
         if line.starts_with("GET") && path.ends_with("/manifest") {
@@ -428,11 +428,13 @@ fn a_deleted_file_becomes_a_tombstone_after_the_grace() {
             (404, Vec::new())
         }
     });
-    assert!(sync_state_at(
-        &Roots::one(&root),
-        &sync_cfg(&endpoint),
-        || false
-    ));
+    let cfg = sync_cfg(&endpoint);
+    std::fs::write(
+        root.join(cfg.sidecar_name("sync-missing")),
+        b"0 attachments/gone\n",
+    )
+    .unwrap();
+    assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
     let reqs = reqs.lock().unwrap().clone();
     let tombstone = reqs
         .iter()
@@ -466,7 +468,6 @@ fn a_mass_disappearance_is_not_a_deletion() {
         manifest.push_str(&format!("{} 3 attachments/gone{i}\n", "a".repeat(64)));
         missing.push_str(&format!("0 attachments/gone{i}\n"));
     }
-    std::fs::write(root.join(".sync-missing"), missing).unwrap();
     let (endpoint, seen) = fake_bucket(move |line| {
         let path = req_path(line);
         if line.starts_with("GET") && path.ends_with("/manifest") {
@@ -481,11 +482,9 @@ fn a_mass_disappearance_is_not_a_deletion() {
             (404, Vec::new())
         }
     });
-    assert!(sync_state_at(
-        &Roots::one(&root),
-        &sync_cfg(&endpoint),
-        || false
-    ));
+    let cfg = sync_cfg(&endpoint);
+    std::fs::write(root.join(cfg.sidecar_name("sync-missing")), missing).unwrap();
+    assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
     let seen = seen.lock().unwrap().clone();
     assert!(
         !seen
@@ -519,7 +518,6 @@ fn the_fraction_guard_refuses_a_large_partial_deletion() {
         manifest.push_str(&format!("{} 4 attachments/gone{i}\n", "a".repeat(64)));
         missing.push_str(&format!("0 attachments/gone{i}\n"));
     }
-    std::fs::write(root.join(".sync-missing"), missing).unwrap();
     let (endpoint, seen) = fake_bucket(move |line| {
         let path = req_path(line);
         if line.starts_with("GET") && path.ends_with("/manifest") {
@@ -534,11 +532,9 @@ fn the_fraction_guard_refuses_a_large_partial_deletion() {
             (404, Vec::new())
         }
     });
-    assert!(sync_state_at(
-        &Roots::one(&root),
-        &sync_cfg(&endpoint),
-        || false
-    ));
+    let cfg = sync_cfg(&endpoint);
+    std::fs::write(root.join(cfg.sidecar_name("sync-missing")), missing).unwrap();
+    assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
     let seen = seen.lock().unwrap().clone();
     assert!(
         !seen
@@ -554,7 +550,6 @@ fn a_sole_missing_file_is_not_a_deletion() {
     let root = std::env::temp_dir().join(format!("vw-sup-sole-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".sync-missing"), b"0 attachments/sole\n").unwrap();
     let (endpoint, seen) = fake_bucket(move |line| {
         let path = req_path(line);
         if line.starts_with("GET") && path.ends_with("/manifest") {
@@ -572,11 +567,13 @@ fn a_sole_missing_file_is_not_a_deletion() {
             (404, Vec::new())
         }
     });
-    assert!(sync_state_at(
-        &Roots::one(&root),
-        &sync_cfg(&endpoint),
-        || false
-    ));
+    let cfg = sync_cfg(&endpoint);
+    std::fs::write(
+        root.join(cfg.sidecar_name("sync-missing")),
+        b"0 attachments/sole\n",
+    )
+    .unwrap();
+    assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
     let seen = seen.lock().unwrap().clone();
     assert!(
         !seen
@@ -594,7 +591,6 @@ fn identity_files_are_never_tombstoned() {
     let root = std::env::temp_dir().join(format!("vw-sup-identity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".sync-missing"), b"0 tailscaled.state\n").unwrap();
     let (endpoint, seen) = fake_bucket(move |line| {
         let path = req_path(line);
         if line.starts_with("GET") && path.ends_with("/manifest") {
@@ -612,11 +608,13 @@ fn identity_files_are_never_tombstoned() {
             (404, Vec::new())
         }
     });
-    assert!(sync_state_at(
-        &Roots::one(&root),
-        &sync_cfg(&endpoint),
-        || false
-    ));
+    let cfg = sync_cfg(&endpoint);
+    std::fs::write(
+        root.join(cfg.sidecar_name("sync-missing")),
+        b"0 tailscaled.state\n",
+    )
+    .unwrap();
+    assert!(sync_state_at(&Roots::one(&root), &cfg, || false));
     let seen = seen.lock().unwrap().clone();
     assert!(
         !seen
@@ -657,7 +655,7 @@ fn a_hash_mismatch_marks_the_path_for_repair() {
         !restore_state_at(&Roots::one(&root), &cfg, || false),
         "a hash mismatch must fail the pull"
     );
-    let repair = read_repair(&root);
+    let repair = read_repair(&root, &cfg);
     assert!(
         repair.contains("attachments/u"),
         "the path must be queued for repair: {repair:?}"

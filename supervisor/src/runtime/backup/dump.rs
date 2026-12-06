@@ -87,7 +87,10 @@ pub fn tick(cfg: &DbBackupConfig, abort: impl Fn() -> bool + Sync) {
     // The local lineage: current sidecars hold a generation; a pre-manifest
     // sidecar holds an object name, resolved against the manifest now.
     let sidecar = cfg.sidecar_key();
-    let known = resolve_known(lineage::read(&cfg.state_dir, &sidecar), &manifest);
+    let known = resolve_known(
+        lineage::read_with_legacy(&cfg.state_dir, &sidecar, Some(&cfg.legacy_sidecar_key())),
+        &manifest,
+    );
     if matches!(lineage::verdict(known, manifest.latest()), Verdict::Refuse) {
         log::err(&format!(
             "db backup: the bucket holds a newer backup than this database's lineage; \

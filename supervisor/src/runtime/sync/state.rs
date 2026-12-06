@@ -68,17 +68,19 @@ pub(super) fn build(cfg: &SyncConfig) -> Option<Client> {
 }
 
 /// The local record of files the bucket no longer holds correctly: the
-/// next push re-uploads them even though the manifest still matches.
-pub(super) fn repair_path(root: &Path) -> std::path::PathBuf {
-    root.join(".sync-repair")
+/// next push re-uploads them even though the manifest still matches. It is
+/// scoped to the remote identity, so switching buckets cannot inherit a
+/// repair list that forces stale local bytes over a newer bucket copy.
+pub(super) fn repair_path(root: &Path, cfg: &SyncConfig) -> std::path::PathBuf {
+    root.join(cfg.sidecar_name("sync-repair"))
 }
 
 /// The repair list is a sidecar, not user input: cap and no-follow it.
 const MAX_REPAIR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read the repair list; a missing or unreadable sidecar is empty.
-pub(super) fn read_repair(root: &Path) -> BTreeSet<String> {
-    read_capped(&repair_path(root).to_string_lossy(), MAX_REPAIR_BYTES)
+pub(super) fn read_repair(root: &Path, cfg: &SyncConfig) -> BTreeSet<String> {
+    read_capped(&repair_path(root, cfg).to_string_lossy(), MAX_REPAIR_BYTES)
         .map(|text| text.lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
@@ -86,8 +88,8 @@ pub(super) fn read_repair(root: &Path) -> BTreeSet<String> {
 /// Rewrite the repair list; an empty list removes the file. Best-effort:
 /// a failed write only means the next boot re-computes it. Atomic, so a
 /// symlink at the sidecar path is replaced, never followed.
-pub(super) fn write_repair(root: &Path, rels: &BTreeSet<String>) {
-    let path = repair_path(root);
+pub(super) fn write_repair(root: &Path, cfg: &SyncConfig, rels: &BTreeSet<String>) {
+    let path = repair_path(root, cfg);
     if rels.is_empty() {
         let _ = std::fs::remove_file(&path);
         return;
@@ -377,7 +379,7 @@ fn reconcile_objects(
 
     // Verify every referenced object against the listing (presence and
     // size; content is only checked when a pull downloads it).
-    let mut repair = read_repair(&roots.state);
+    let mut repair = read_repair(&roots.state, cfg);
     if let Some(manifest) = manifest {
         for (rel, entry) in manifest.iter() {
             if abort() {
@@ -415,7 +417,7 @@ fn reconcile_objects(
             }
         }
     }
-    write_repair(&roots.state, &repair);
+    write_repair(&roots.state, cfg, &repair);
     recovered
 }
 
@@ -634,9 +636,9 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
         }
     }
     if !invalid_pulls.is_empty() {
-        let mut repair = read_repair(&roots.state);
+        let mut repair = read_repair(&roots.state, cfg);
         repair.extend(invalid_pulls);
-        write_repair(&roots.state, &repair);
+        write_repair(&roots.state, cfg, &repair);
     }
     // Recover objects the manifest does not name (a crash between the PUT
     // and the manifest write, or an unreadable manifest), and note any
