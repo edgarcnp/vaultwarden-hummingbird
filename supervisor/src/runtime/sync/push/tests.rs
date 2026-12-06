@@ -462,3 +462,59 @@ fn a_failed_upload_blocks_the_rebuilt_manifest() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A newer legacy key is the current source; an older content-addressed
+/// object must not block the rebuild even when the local bytes differ from
+/// that object.
+#[test]
+fn a_newer_legacy_key_supersedes_an_older_content_object() {
+    let root = std::env::temp_dir().join(format!("vw-sup-newerlegacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    std::fs::write(root.join("attachments/x"), b"legacy-new").unwrap();
+    let old_sha = crate::util::hash::sha256_bytes(b"bucket-old");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>objects/attachments/x/{old_sha}</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         <Contents><Key>attachments/x</Key>\
+         <LastModified>2026-02-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else if line.starts_with("POST") && line.contains("delete=") {
+            (
+                200,
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                  <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                  </DeleteResult>"
+                    .to_vec(),
+            )
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(
+        sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "the newer legacy key is the current source"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(line, _)| line.starts_with("PUT") && req_path(line).ends_with("/manifest")),
+        "the rebuild publishes its manifest: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

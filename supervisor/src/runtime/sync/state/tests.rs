@@ -238,6 +238,112 @@ fn pull_falls_back_to_the_legacy_key_with_hash_verification() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Without a manifest, a mixed bucket restores the newest source: a newer
+/// content-addressed object must win over the older legacy key.
+#[test]
+fn a_no_manifest_pull_restores_the_newest_content_object() {
+    let root = std::env::temp_dir().join(format!("vw-sup-mixedpull-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let sha = crate::util::hash::sha256_bytes(b"bucket-new");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>attachments/x</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         <Contents><Key>objects/attachments/x/{sha}</Key>\
+         <LastModified>2026-02-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("GET") && path.contains("/objects/attachments/x/") {
+            (200, b"bucket-new".to_vec())
+        } else if line.starts_with("GET") && path.ends_with("/attachments/x") {
+            (200, b"legacy-old".to_vec())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(restore_bulk_at(
+        &Roots::one(&root),
+        &sync_cfg(&endpoint),
+        || false
+    ));
+    assert_eq!(
+        std::fs::read(root.join("attachments/x")).unwrap(),
+        b"bucket-new",
+        "the newer content object wins"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|l| l.starts_with("GET") && req_path(l).contains("/objects/attachments/x/")),
+        "the content-addressed key is read: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Without a manifest, a newer legacy key is the current source and must win
+/// over the older content-addressed object.
+#[test]
+fn a_no_manifest_pull_restores_a_newer_legacy_key() {
+    let root = std::env::temp_dir().join(format!("vw-sup-newerpull-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let old_sha = crate::util::hash::sha256_bytes(b"bucket-old");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>objects/attachments/x/{old_sha}</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         <Contents><Key>attachments/x</Key>\
+         <LastModified>2026-02-01T00:00:00.000Z</LastModified><Size>10</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("GET") && path.contains("/objects/attachments/x/") {
+            (200, b"bucket-old".to_vec())
+        } else if line.starts_with("GET") && path.ends_with("/attachments/x") {
+            (200, b"legacy-new".to_vec())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(restore_bulk_at(
+        &Roots::one(&root),
+        &sync_cfg(&endpoint),
+        || false
+    ));
+    assert_eq!(
+        std::fs::read(root.join("attachments/x")).unwrap(),
+        b"legacy-new",
+        "the newer legacy key wins"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|l| l.starts_with("GET") && req_path(l).ends_with("/attachments/x")),
+        "the legacy key is read: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn object_keys_split_back_into_rel_and_sha() {
     let sha = "ab".repeat(32);

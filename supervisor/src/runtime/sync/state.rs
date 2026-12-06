@@ -22,8 +22,9 @@
 //! the copy the previous manifest names (the next run re-uploads and
 //! commits again). Entries a bucket inherited from before this layout are
 //! still pulled from their old `<rel>` key on a miss. Without a manifest
-//! (a pre-manifest bucket) the name listing is used, size-checked only,
-//! until the first push writes one. Hashes are cached locally keyed by
+//! (a pre-manifest bucket) the name listing is used, newest version first;
+//! legacy path keys are size-checked only, until the first push writes one.
+//! Hashes are cached locally keyed by
 //! (size, mtime, ctime) ([`super::cache`]) so a quiet push does not
 //! re-hash gigabytes, and a cached hash is only ever used to *skip* —
 //! every upload records a hash computed from the bytes on disk.
@@ -42,6 +43,7 @@
 //! resurrected, and a bounded GC removes its objects after another day. A
 //! file that reappears locally clears its tombstone on the next push.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
@@ -236,27 +238,27 @@ fn choose_newest(versions: impl Iterator<Item = (String, Version)>) -> BTreeMap<
     chosen
 }
 
-/// Bucket-relative synced files whose bucket content is not provably
-/// covered locally, over the whole prefix (both layouts). A content-addressed
-/// object is covered only when the local bytes hash to the SHA-256 in its key;
-/// a legacy path key is covered when the local regular file has the listed
-/// size, because the key carries no hash. Only the newest version of a file
-/// matters: an older object is superseded by the rebuild, and an older legacy
-/// key below a newer matching content-addressed object does not block it.
-/// `None` = the listing failed, which the caller treats as "cannot prove
-/// completeness".
-pub(super) fn remote_only_files(
-    client: &Client,
+/// A listing split into the two layouts: the newest unambiguous
+/// content-addressed version per path, every legacy path key, and malformed
+/// top-level object keys a caller must not silently ignore.
+struct ListingVersions {
+    objects: BTreeMap<String, Version>,
+    legacy: BTreeMap<String, (u64, String)>,
+    malformed: Vec<String>,
+}
+
+/// Classify one listing. `keep` filters synced paths for the caller's scope;
+/// metadata and folder markers are always dropped.
+fn classify_listing(
+    listed: &[Listed],
     cfg: &SyncConfig,
-    roots: &Roots,
-    tombstones: &Tombstones,
     abort: &impl Fn() -> bool,
-) -> Option<Vec<String>> {
-    let listed = client.list(cfg.prefix(), abort).ok()?;
+    keep: impl Fn(&str) -> bool,
+) -> Option<ListingVersions> {
     let mut objects: BTreeMap<String, Vec<Version>> = BTreeMap::new();
-    let mut legacy: BTreeMap<String, (u64, String)> = BTreeMap::new();
-    let mut missing = Vec::new();
-    for item in &listed {
+    let mut legacy = BTreeMap::new();
+    let mut malformed = Vec::new();
+    for item in listed {
         if abort() {
             return None;
         }
@@ -267,7 +269,7 @@ pub(super) fn remote_only_files(
             continue;
         }
         if let Some((rel, sha256)) = split_object_key(&item.key, cfg.prefix()) {
-            if tombstones.contains(rel) || !is_synced_file(rel, cfg.state_file.as_deref()) {
+            if !keep(rel) {
                 continue;
             }
             objects.entry(rel.to_string()).or_default().push(Version {
@@ -284,34 +286,73 @@ pub(super) fn remote_only_files(
             if rest == "objects" || rest.ends_with('/') {
                 continue;
             }
-            missing.push(rest.to_string());
+            malformed.push(rest.to_string());
             continue;
         }
-        if tombstones.contains(rest) || !is_synced_file(rest, cfg.state_file.as_deref()) {
+        if !keep(rest) {
             continue;
         }
         legacy.insert(rest.to_string(), (item.size, item.last_modified.clone()));
     }
-    // The rebuild names the content the local volume holds. Only the newest
-    // bucket version has to match: an older object is superseded, and a
-    // version whose stamps cannot be ordered is not proof of anything.
-    let rels: Vec<String> = objects.keys().cloned().collect();
-    let chosen = choose_newest(objects.into_iter().flat_map(|(rel, versions)| {
+    let objects = choose_newest(objects.into_iter().flat_map(|(rel, versions)| {
         versions
             .into_iter()
             .map(move |version| (rel.clone(), version))
     }));
-    for rel in rels {
+    Some(ListingVersions {
+        objects,
+        legacy,
+        malformed,
+    })
+}
+
+/// Order the legacy key for `rel` against the newest content-addressed
+/// version. `None` when either stamp is missing or unparseable, or the path
+/// has only one layout.
+fn legacy_order(view: &ListingVersions, rel: &str) -> Option<Ordering> {
+    let current = view.objects.get(rel)?;
+    let (_, stamp) = view.legacy.get(rel)?;
+    let legacy = stamp.parse::<jiff::Timestamp>().ok()?;
+    let current = current.last_modified.parse::<jiff::Timestamp>().ok()?;
+    Some(legacy.cmp(&current))
+}
+
+/// Bucket-relative synced files whose bucket content is not provably
+/// covered locally, over the whole prefix (both layouts). A content-addressed
+/// object is covered only when the local bytes hash to the SHA-256 in its key;
+/// a legacy path key is covered when the local regular file has the listed
+/// size, because the key carries no hash. Only the newest version of a file
+/// matters: the older layout is a fallback. `None` = the listing failed or
+/// the pass was aborted, which the caller treats as "cannot prove
+/// completeness".
+pub(super) fn remote_only_files(
+    client: &Client,
+    cfg: &SyncConfig,
+    roots: &Roots,
+    tombstones: &Tombstones,
+    abort: &impl Fn() -> bool,
+) -> Option<Vec<String>> {
+    let listed = client.list(cfg.prefix(), abort).ok()?;
+    let view = classify_listing(&listed, cfg, abort, |rel| {
+        !tombstones.contains(rel) && is_synced_file(rel, cfg.state_file.as_deref())
+    })?;
+    let mut missing = view.malformed.clone();
+    for rel in view.objects.keys() {
         if abort() {
             return None;
         }
-        match chosen.get(&rel) {
+        // A strictly newer legacy key is the current source; its size check
+        // below decides, so the older object is only a fallback.
+        if legacy_order(&view, rel) == Some(Ordering::Greater) {
+            continue;
+        }
+        match view.objects.get(rel) {
             Some(version)
-                if local_object_matches(roots, cfg, &rel, version.size, &version.sha256) => {}
-            _ => missing.push(rel),
+                if local_object_matches(roots, cfg, rel, version.size, &version.sha256) => {}
+            _ => missing.push(rel.clone()),
         }
     }
-    for (rel, (size, stamp)) in legacy {
+    for (rel, (size, _)) in &view.legacy {
         if abort() {
             return None;
         }
@@ -319,17 +360,11 @@ pub(super) fn remote_only_files(
         // fallback, not the current copy. Requiring its size would stall a
         // migrated bucket after a manifest loss. A newer or unorderable
         // legacy key may still be current, so it keeps the size check.
-        if let Some(current) = chosen.get(&rel)
-            && let (Ok(legacy), Ok(current)) = (
-                stamp.parse::<jiff::Timestamp>(),
-                current.last_modified.parse::<jiff::Timestamp>(),
-            )
-            && legacy < current
-        {
+        if legacy_order(&view, rel) == Some(Ordering::Less) {
             continue;
         }
-        if !local_size_matches(roots, cfg, &rel, size) {
-            missing.push(rel);
+        if !local_size_matches(roots, cfg, rel, *size) {
+            missing.push(rel.clone());
         }
     }
     missing.sort();
@@ -691,29 +726,35 @@ fn restore_scoped_at(
                     return false;
                 }
             };
+            // A bare listing can still order versions by timestamp. Restore
+            // the newest source of each path, whichever layout holds it.
+            let Some(view) = classify_listing(&listed, cfg, &abort, |rel| {
+                !tombstones.contains(rel)
+                    && is_synced_file(rel, cfg.state_file.as_deref())
+                    && scope.includes(rel)
+            }) else {
+                unreachable(&mut incomplete);
+                return false;
+            };
             let mut targets = Vec::new();
-            for Listed { key, size, .. } in &listed {
-                let Some(rel) = key.strip_prefix(cfg.prefix()) else {
-                    continue;
-                };
-                // The manifest and tombstone objects are metadata, not
-                // synced files.
-                if rel == MANIFEST_NAME || rel == TOMBSTONES_NAME {
-                    continue;
-                }
-                // Content-addressed objects are restorable only through a
-                // manifest (a bare listing cannot order versions); skip
-                // them in the legacy view.
-                if rel.starts_with("objects/") {
-                    continue;
-                }
-                // The prefix is shared with DB backups and may contain
-                // provider metadata; only the durable set is pulled.
-                if !is_synced_file(rel, cfg.state_file.as_deref()) || !scope.includes(rel) {
-                    continue;
+            for (rel, version) in &view.objects {
+                if legacy_order(&view, rel) == Some(Ordering::Greater) {
+                    continue; // the newer legacy key is the target below
                 }
                 targets.push(Target {
-                    rel: rel.to_string(),
+                    rel: rel.clone(),
+                    size: Some(version.size),
+                    sha256: Some(version.sha256.clone()),
+                });
+            }
+            for (rel, (size, _)) in &view.legacy {
+                if view.objects.contains_key(rel)
+                    && legacy_order(&view, rel) != Some(Ordering::Greater)
+                {
+                    continue; // the object is current; its target is above
+                }
+                targets.push(Target {
+                    rel: rel.clone(),
                     size: Some(*size),
                     sha256: None,
                 });

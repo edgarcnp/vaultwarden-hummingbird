@@ -127,18 +127,18 @@ deleting bucket data.
   only on a committed manifest and a readable tombstone list.
 - A file that reappears locally clears its tombstone on the next push.
 
-A push is refused while the bucket cannot be proven complete, for example
-after a partial restore. The fallback path-key layout is never written in that
-state. A manifest rebuild is
-published only when every bucket object is covered locally, every local path
-uploaded cleanly, and no restore block remains; otherwise the push leaves any
-new objects unreferenced and retries after a complete restore.
+A push that must rebuild the manifest is refused while the bucket cannot be
+proven complete, for example after a partial restore. The fallback path-key
+layout is never written in that state. A manifest rebuild is published only
+when every bucket object is covered locally, every local path uploaded
+cleanly, and no restore block remains; otherwise the push leaves any new
+objects unreferenced and retries after a complete restore.
 
 If a push refuses because coverage cannot be proven, the log names the
-uncovered paths. Removing a stale local copy and rebooting lets reconciliation
-restore the bucket's newest object. A legacy key that is newer than the newest
-content-addressed object still has to match by size; delete or reconcile that
-key if it is the stale copy.
+uncovered paths. Removing a stale local copy and rebooting restores the newest
+source for that path, whichever layout holds it. A legacy key newer than the
+newest content-addressed object is the current source and is checked by size;
+delete or reconcile it if it is the stale copy.
 
 ## Limits
 

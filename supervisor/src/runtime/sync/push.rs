@@ -100,11 +100,11 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     // A rebuilt manifest must cover everything already in the bucket, or
     // publishing it would orphan the files it omits. A content-addressed
     // object is covered only when the local bytes hash to its key; a legacy
-    // path key is size-checked. When a synced file is not covered, or the
-    // listing itself fails, the supervisor cannot prove completeness and
-    // must not publish a rebuild: an omitted object could be collected or
-    // replaced by a later stale upload. Skip the push until a complete
-    // pull/manifest exists.
+    // path key is size-checked when it is the newest source. When a synced
+    // file is not covered, or the listing itself fails, the supervisor
+    // cannot prove completeness and must not publish a rebuild: an omitted
+    // object could be collected or replaced by a later stale upload. Skip
+    // the push until a complete pull/manifest exists.
     let (mut tombstones, tombstones_trusted) = match load_tombstones(&client, cfg, &abort) {
         Ok(Some(tombstones)) => (tombstones, true),
         Ok(None) => (Tombstones::default(), true),
