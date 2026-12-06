@@ -272,6 +272,16 @@ fn choose_newest_orders_versions_and_skips_ambiguity() {
         .into_iter(),
     );
     assert_eq!(chosen.get("a").unwrap().sha256, "new");
+    // An older tie below a distinct newest does not hide it.
+    let chosen = choose_newest(
+        [
+            ("a".to_string(), version("old-1", "2026-01-01T00:00:00Z")),
+            ("a".to_string(), version("old-2", "2026-01-01T00:00:00Z")),
+            ("a".to_string(), version("new", "2026-02-01T00:00:00Z")),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(chosen.get("a").unwrap().sha256, "new");
     // equal or missing timestamps are ambiguous: skipped
     for versions in [
         [
@@ -362,6 +372,15 @@ fn choose_newest_orders_parsed_instants_not_strings() {
         !chosen.contains_key("a"),
         "equal instants at different precision must be skipped"
     );
+}
+
+#[test]
+fn uncovered_message_names_paths_and_the_recovery() {
+    let message = uncovered_message(&["attachments/a".into(), "rsa_key".into()]);
+    assert!(message.contains("attachments/a"));
+    assert!(message.contains("rsa_key"));
+    assert!(message.contains("2 file(s)"));
+    assert!(message.contains("remove a stale local file"));
 }
 
 #[test]

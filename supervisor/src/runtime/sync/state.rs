@@ -225,7 +225,9 @@ fn choose_newest(versions: impl Iterator<Item = (String, Version)>) -> BTreeMap<
             continue;
         }
         parsed.sort_by_key(|(stamp, _)| *stamp);
-        if parsed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        // Only the maximum has to be unique. An older tie is still
+        // ordered below a distinct newest and must not hide it.
+        if parsed.len() > 1 && parsed[parsed.len() - 2].0 == parsed[parsed.len() - 1].0 {
             continue;
         }
         let (_, version) = parsed.pop().expect("non-empty");
@@ -238,8 +240,9 @@ fn choose_newest(versions: impl Iterator<Item = (String, Version)>) -> BTreeMap<
 /// covered locally, over the whole prefix (both layouts). A content-addressed
 /// object is covered only when the local bytes hash to the SHA-256 in its key;
 /// a legacy path key is covered when the local regular file has the listed
-/// size, because the key carries no hash. Only the newest content-addressed
-/// version of a file matters: an older object is superseded by the rebuild.
+/// size, because the key carries no hash. Only the newest version of a file
+/// matters: an older object is superseded by the rebuild, and an older legacy
+/// key below a newer matching content-addressed object does not block it.
 /// `None` = the listing failed, which the caller treats as "cannot prove
 /// completeness".
 pub(super) fn remote_only_files(
@@ -251,7 +254,7 @@ pub(super) fn remote_only_files(
 ) -> Option<Vec<String>> {
     let listed = client.list(cfg.prefix(), abort).ok()?;
     let mut objects: BTreeMap<String, Vec<Version>> = BTreeMap::new();
-    let mut legacy: BTreeMap<String, u64> = BTreeMap::new();
+    let mut legacy: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut missing = Vec::new();
     for item in &listed {
         if abort() {
@@ -274,16 +277,20 @@ pub(super) fn remote_only_files(
             });
             continue;
         }
-        // A malformed content-addressed key cannot be attributed to a
-        // synced path, so this pass cannot prove what it covers.
-        if rest.starts_with("objects/") {
+        // A console folder marker is not a file; skip it. Any other
+        // malformed content-addressed key cannot be attributed to a synced
+        // path, so this pass cannot prove what it covers.
+        if rest == "objects" || rest.starts_with("objects/") {
+            if rest == "objects" || rest.ends_with('/') {
+                continue;
+            }
             missing.push(rest.to_string());
             continue;
         }
         if tombstones.contains(rest) || !is_synced_file(rest, cfg.state_file.as_deref()) {
             continue;
         }
-        legacy.insert(rest.to_string(), item.size);
+        legacy.insert(rest.to_string(), (item.size, item.last_modified.clone()));
     }
     // The rebuild names the content the local volume holds. Only the newest
     // bucket version has to match: an older object is superseded, and a
@@ -295,13 +302,32 @@ pub(super) fn remote_only_files(
             .map(move |version| (rel.clone(), version))
     }));
     for rel in rels {
+        if abort() {
+            return None;
+        }
         match chosen.get(&rel) {
             Some(version)
                 if local_object_matches(roots, cfg, &rel, version.size, &version.sha256) => {}
             _ => missing.push(rel),
         }
     }
-    for (rel, size) in legacy {
+    for (rel, (size, stamp)) in legacy {
+        if abort() {
+            return None;
+        }
+        // A legacy key older than the newest content-addressed object is a
+        // fallback, not the current copy. Requiring its size would stall a
+        // migrated bucket after a manifest loss. A newer or unorderable
+        // legacy key may still be current, so it keeps the size check.
+        if let Some(current) = chosen.get(&rel)
+            && let (Ok(legacy), Ok(current)) = (
+                stamp.parse::<jiff::Timestamp>(),
+                current.last_modified.parse::<jiff::Timestamp>(),
+            )
+            && legacy < current
+        {
+            continue;
+        }
         if !local_size_matches(roots, cfg, &rel, size) {
             missing.push(rel);
         }
@@ -309,6 +335,28 @@ pub(super) fn remote_only_files(
     missing.sort();
     missing.dedup();
     Some(missing)
+}
+
+/// The refusal log for a rebuilt manifest whose bucket coverage is unproven:
+/// a short, sanitized path list and the operator's recovery options.
+pub(super) fn uncovered_message(missing: &[String]) -> String {
+    let mut names = String::new();
+    for rel in missing.iter().take(5) {
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(&log::sanitize(rel));
+    }
+    if missing.len() > 5 {
+        names.push_str(", ...");
+    }
+    format!(
+        "state sync: the bucket holds {} file(s) not provably covered by local \
+         content ({names}); refusing to push until they are restored (remove a \
+         stale local file and reboot so the pull can fill it, or repair the \
+         bucket key)",
+        missing.len()
+    )
 }
 
 /// Whether the local copy is a regular file of `size` bytes whose SHA-256 is

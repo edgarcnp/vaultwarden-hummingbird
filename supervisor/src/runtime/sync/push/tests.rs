@@ -335,3 +335,130 @@ fn a_matching_legacy_size_allows_the_rebuild() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A legacy key older than the newest content-addressed object is a fallback,
+/// not the current copy. Its stale size must not stall a migrated bucket after
+/// the manifest is lost.
+#[test]
+fn a_stale_legacy_key_does_not_block_a_newer_content_object() {
+    let root = std::env::temp_dir().join(format!("vw-sup-stalelegacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    std::fs::write(root.join("attachments/x"), b"bucket-new2").unwrap();
+    let bucket_sha = crate::util::hash::sha256_bytes(b"bucket-new2");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>attachments/x</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>9</Size></Contents>\
+         <Contents><Key>objects/attachments/x/{bucket_sha}</Key>\
+         <LastModified>2026-02-01T00:00:00.000Z</LastModified><Size>11</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(
+        sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "the newer content object supersedes the stale legacy key"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(line, _)| line.starts_with("PUT") && req_path(line).ends_with("/manifest")),
+        "the rebuild publishes its manifest: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A zero-byte console folder marker under `objects/` is not a file and must
+/// not disable every rebuild.
+#[test]
+fn an_object_folder_marker_does_not_block_a_rebuild() {
+    let root = std::env::temp_dir().join(format!("vw-sup-foldermark-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    let listing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>objects/attachments/</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>0</Size></Contents>\
+         </ListBucketResult>";
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.as_bytes().to_vec())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(
+        sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "a folder marker is not uncovered content"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(line, _)| line.starts_with("PUT") && req_path(line).ends_with("/manifest")),
+        "the rebuild publishes its manifest: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A rebuilt manifest is published only when every local path pushed
+/// cleanly: one failed upload would leave its bucket object unlisted.
+#[test]
+fn a_failed_upload_blocks_the_rebuilt_manifest() {
+    let root = std::env::temp_dir().join(format!("vw-sup-rebuildfail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    std::fs::write(root.join("attachments/a"), b"attachment").unwrap();
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, empty_listing())
+        } else if line.starts_with("PUT") && path.contains("/objects/attachments/a/") {
+            (500, Vec::new())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(
+        !sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "the failed upload fails the push"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT") && req_path(line).ends_with("/manifest")),
+        "no rebuilt manifest may omit the failed path: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

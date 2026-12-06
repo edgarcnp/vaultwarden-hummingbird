@@ -22,7 +22,7 @@ use super::cache::Cache;
 use super::manifest::{Entry, Manifest};
 use super::state::{
     BULK_SENTINEL, CRITICAL_SENTINEL, object_key, read_incomplete, read_repair, remote_only_files,
-    write_repair,
+    uncovered_message, write_repair,
 };
 use super::synced::{Roots, is_bulk, is_deletable, is_synced_file, local_synced_files};
 use super::tombstone::{MAX_TOMBSTONES_PER_RUN, Missing, Tombstones, now_unix};
@@ -101,9 +101,9 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     // publishing it would orphan the files it omits. A content-addressed
     // object is covered only when the local bytes hash to its key; a legacy
     // path key is size-checked. When a synced file is not covered, or the
-    // listing itself fails, the supervisor cannot prove completeness. It
-    // must not write mutable path keys in that state: a changed local file
-    // could overwrite a newer bucket copy. Skip the push until a complete
+    // listing itself fails, the supervisor cannot prove completeness and
+    // must not publish a rebuild: an omitted object could be collected or
+    // replaced by a later stale upload. Skip the push until a complete
     // pull/manifest exists.
     let (mut tombstones, tombstones_trusted) = match load_tombstones(&client, cfg, &abort) {
         Ok(Some(tombstones)) => (tombstones, true),
@@ -120,12 +120,7 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
         match remote_only_files(&client, cfg, roots, &tombstones, &abort) {
             Some(missing) if missing.is_empty() => {}
             Some(missing) => {
-                log::err(&format!(
-                    "state sync: the bucket holds {} file(s) not provably covered by \
-                     local content; refusing to push until they are restored (a \
-                     path-key write could overwrite a newer copy)",
-                    missing.len()
-                ));
+                log::err(&uncovered_message(&missing));
                 return false;
             }
             None => {
@@ -433,11 +428,14 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
         ));
         failed = true;
     }
+    // A rebuilt manifest is trustworthy only after every local path pushed
+    // cleanly; one failed upload would leave its bucket object unlisted.
+    let rebuild_complete = manifest_loaded || !failed;
     // Only a manifest known to be durable may drive GC: if a new object
     // was uploaded but the manifest write failed, the bucket still names
     // the previous object and deleting it would destroy the usable copy.
     let mut manifest_committed = manifest_loaded && pushed == 0 && !manifest_dirty;
-    if !rebuild_blocked && (pushed > 0 || manifest_dirty) {
+    if !rebuild_blocked && rebuild_complete && (pushed > 0 || manifest_dirty) {
         match store_manifest(&client, cfg, &manifest, &abort) {
             Ok(()) => {
                 manifest_committed = true;
