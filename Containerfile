@@ -93,6 +93,11 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" \
 FROM ${BUILDER_IMAGE} AS supervisor
 # TARGETARCH is BuildKit-predefined; uname fallback for non-BuildKit builders
 ARG TARGETARCH
+# ureq 3.6 defaults its rustls provider to aws-lc-rs, whose C sources build
+# with CMake. The builder image ships gcc/make but not cmake; this stays in
+# the build stage and never reaches the runtime image.
+# hadolint ignore=DL3041
+RUN dnf -y install cmake && dnf clean all
 WORKDIR /src
 COPY supervisor/Cargo.toml supervisor/Cargo.lock ./
 COPY supervisor/src ./src

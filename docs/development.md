@@ -7,6 +7,8 @@ Rust program (`supervisor/`) that acts as the container's init process.
 
 - [Podman](https://podman.io/) or Docker, to build and run the image.
 - Rust `1.100` for the supervisor (CI pins `1.100.0`).
+- CMake: the supervisor's `aws-lc-rs` TLS provider compiles native code. CI
+  and the image builder provide it; a local `cargo test` needs it on `PATH`.
 - A Tailscale account for end-to-end testing.
 
 ## Build the image
