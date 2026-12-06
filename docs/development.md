@@ -79,7 +79,12 @@ docs/              user, operator, and developer guides
 
 ```text
 supervisor/src/
-├── main.rs        startup and the --healthcheck / probe modes
+├── main.rs        thin binary entry into the library
+├── lib.rs         module wiring and the public run entry
+├── entry.rs       boot vs --healthcheck dispatch
+├── probe.rs       isolation-probe implementation
+├── bin/
+│   └── supervisor-probe.rs  probe binary (never the container entrypoint)
 ├── boot.rs        the boot phase machine
 ├── config/        dotenv + environment -> validated Config
 ├── s3/            transport policy + put/get/head/list/delete client
