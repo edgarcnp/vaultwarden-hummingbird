@@ -518,3 +518,68 @@ fn a_newer_legacy_key_supersedes_an_older_content_object() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A content-addressed path whose newest version cannot be ordered is still
+/// bucket content the rebuild cannot prove. It must block the push even when
+/// the local file matches one of the versions; omitting it would let GC
+/// delete the other.
+#[test]
+fn an_ambiguous_content_group_blocks_the_rebuild() {
+    let root = std::env::temp_dir().join(format!("vw-sup-ambiguous-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("attachments")).unwrap();
+    std::fs::write(root.join("rsa_key"), b"key").unwrap();
+    std::fs::write(root.join("attachments/x"), b"bucket-a").unwrap();
+    let sha_a = crate::util::hash::sha256_bytes(b"bucket-a");
+    let sha_b = crate::util::hash::sha256_bytes(b"bucket-b");
+    let listing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>vw</Name><Prefix></Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>false</IsTruncated>\
+         <Contents><Key>objects/attachments/x/{sha_a}</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>8</Size></Contents>\
+         <Contents><Key>objects/attachments/x/{sha_b}</Key>\
+         <LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>8</Size></Contents>\
+         </ListBucketResult>"
+    );
+    let (endpoint, seen) = fake_bucket_capturing(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && (path.ends_with("/manifest") || path.ends_with("/tombstones"))
+        {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, listing.clone().into_bytes())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else if line.starts_with("POST") && line.contains("delete=") {
+            (
+                200,
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                  <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                  </DeleteResult>"
+                    .to_vec(),
+            )
+        } else {
+            (404, Vec::new())
+        }
+    });
+    assert!(
+        !sync_state_at(&Roots::one(&root), &sync_cfg(&endpoint), || false),
+        "the ambiguous content group must fail the push"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen
+            .iter()
+            .any(|(line, _)| line.starts_with("PUT") && req_path(line).ends_with("/manifest")),
+        "no manifest may omit the ambiguous group: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(line, _)| line.starts_with("POST") && line.contains("delete=")),
+        "neither ambiguous object may be garbage-collected: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

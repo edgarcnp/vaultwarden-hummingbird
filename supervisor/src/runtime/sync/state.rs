@@ -245,6 +245,10 @@ struct ListingVersions {
     objects: BTreeMap<String, Version>,
     legacy: BTreeMap<String, (u64, String)>,
     malformed: Vec<String>,
+    /// Content-addressed paths whose newest version cannot be ordered
+    /// (a tied maximum or an unparseable stamp). A rebuild must not omit
+    /// them just because no single version can be chosen.
+    unordered: Vec<String>,
 }
 
 /// Classify one listing. `keep` filters synced paths for the caller's scope;
@@ -294,15 +298,21 @@ fn classify_listing(
         }
         legacy.insert(rest.to_string(), (item.size, item.last_modified.clone()));
     }
+    let rels: Vec<String> = objects.keys().cloned().collect();
     let objects = choose_newest(objects.into_iter().flat_map(|(rel, versions)| {
         versions
             .into_iter()
             .map(move |version| (rel.clone(), version))
     }));
+    let unordered = rels
+        .into_iter()
+        .filter(|rel| !objects.contains_key(rel))
+        .collect();
     Some(ListingVersions {
         objects,
         legacy,
         malformed,
+        unordered,
     })
 }
 
@@ -337,6 +347,7 @@ pub(super) fn remote_only_files(
         !tombstones.contains(rel) && is_synced_file(rel, cfg.state_file.as_deref())
     })?;
     let mut missing = view.malformed.clone();
+    missing.extend(view.unordered.iter().cloned());
     for rel in view.objects.keys() {
         if abort() {
             return None;
