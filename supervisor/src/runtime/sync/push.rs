@@ -17,11 +17,11 @@ use crate::util::log;
 
 mod gc;
 
+use super::bucket::{build, load_manifest, load_tombstones, store_manifest, store_tombstones};
 use super::cache::Cache;
 use super::manifest::{Entry, Manifest};
 use super::state::{
-    BULK_SENTINEL, CRITICAL_SENTINEL, build, load_manifest, load_tombstones, object_key,
-    read_incomplete, read_repair, remote_only_files, store_manifest, store_tombstones,
+    BULK_SENTINEL, CRITICAL_SENTINEL, object_key, read_incomplete, read_repair, remote_only_files,
     write_repair,
 };
 use super::synced::{Roots, is_bulk, is_deletable, is_synced_file, local_synced_files};

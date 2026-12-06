@@ -5,6 +5,7 @@
 //! (the file-set policy both directions filter through), `manifest` (the
 //! bucket-side record with hashes), and `cache` (the local hash cache).
 
+mod bucket;
 mod cache;
 mod manifest;
 mod push;

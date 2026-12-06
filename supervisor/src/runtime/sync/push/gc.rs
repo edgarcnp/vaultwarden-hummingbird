@@ -8,8 +8,9 @@ use crate::config::SyncConfig;
 use crate::s3::Client;
 use crate::util::log;
 
+use super::super::bucket::store_tombstones;
 use super::super::manifest::{MANIFEST_NAME, Manifest};
-use super::super::state::{object_key, split_object_key, store_tombstones};
+use super::super::state::{object_key, split_object_key};
 use super::super::synced::is_synced_file;
 use super::super::tombstone::{MAX_GC_DELETES, TOMBSTONES_NAME, Tombstones, now_unix};
 
