@@ -13,6 +13,7 @@ use super::*;
 use crate::util::hash::sha256_file;
 
 mod gc;
+mod restore_abort;
 
 /// The first push waits for the vault's signing key, but a stop request
 /// or a missing key must end the wait.
