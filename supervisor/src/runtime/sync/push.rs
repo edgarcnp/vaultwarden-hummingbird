@@ -18,10 +18,11 @@ use crate::util::log;
 use super::cache::Cache;
 use super::manifest::{Entry, MANIFEST_NAME, Manifest};
 use super::state::{
-    build, load_manifest, load_tombstones, object_key, read_repair, remote_only_files,
-    split_object_key, store_manifest, store_tombstones, write_repair,
+    BULK_SENTINEL, CRITICAL_SENTINEL, build, load_manifest, load_tombstones, object_key,
+    read_incomplete, read_repair, remote_only_files, split_object_key, store_manifest,
+    store_tombstones, write_repair,
 };
-use super::synced::{Roots, is_deletable, is_synced_file, local_synced_files};
+use super::synced::{Roots, is_bulk, is_deletable, is_synced_file, local_synced_files};
 use super::tombstone::{
     MAX_GC_DELETES, MAX_TOMBSTONES_PER_RUN, Missing, TOMBSTONES_NAME, Tombstones, now_unix,
 };
@@ -146,6 +147,13 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     let mut failed = false;
     let local: BTreeSet<String> = files.iter().cloned().collect();
 
+    // Paths a restore could not place (or could not prove equal to the
+    // bucket). They are never treated as deletions, and the push side
+    // refuses to replace or tombstone them.
+    let incomplete = read_incomplete(&roots.state, cfg);
+    let critical_incomplete =
+        incomplete.contains(CRITICAL_SENTINEL) || incomplete.iter().any(|rel| !is_bulk(rel));
+    let bulk_incomplete = incomplete.contains(BULK_SENTINEL);
     // Deletion lifecycle. A tombstone only follows a day of consistent
     // absence, and a batch that could be a lost volume is refused.
     if tombstones_trusted {
@@ -185,6 +193,11 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
                 is_synced_file(rel, cfg.state_file.as_deref())
                     && !local.contains(*rel)
                     && !tombstones.contains(rel)
+                    // A path a restore could not fetch (or any user content
+                    // while the bulk pass never completed) is not a
+                    // deletion: user intent must not be inferred from a
+                    // failed pull.
+                    && !(bulk_incomplete || incomplete.contains(*rel))
             })
             .map(|(rel, _)| rel.clone())
             .collect();
@@ -198,7 +211,11 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
         let expired: Vec<String> = tracker
             .expired(now)
             .into_iter()
-            .filter(|rel| manifest.get(rel).is_some() && is_deletable(rel))
+            .filter(|rel| {
+                manifest.get(rel).is_some()
+                    && is_deletable(rel)
+                    && !(bulk_incomplete || incomplete.contains(rel))
+            })
             .collect();
         if !expired.is_empty() {
             let total = manifest.len();
@@ -256,6 +273,24 @@ pub(super) fn sync_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() ->
     for rel in &files {
         if abort() {
             return false;
+        }
+        // A path a restore could not place (or prove equal to the bucket)
+        // must not be replaced by whatever the vault created in its place.
+        // A failed critical restore blocks every non-deletable path until a
+        // later pull resolves it; a failed bulk pass or path blocks only
+        // user content.
+        let blocked = incomplete.contains(rel)
+            || (!is_bulk(rel) && critical_incomplete)
+            || (is_bulk(rel) && bulk_incomplete);
+        if blocked {
+            log::err(&format!(
+                "state sync: {} is on the incomplete-restore list; refusing to \
+                 replace the bucket copy (restore it, or remove the local file \
+                 and reboot so the pull can fill it)",
+                log::sanitize(rel)
+            ));
+            failed = true;
+            continue;
         }
         let root = roots.local_root(rel, cfg.state_file.as_deref());
         let mut file = match crate::util::fs::open_under(&root, rel) {

@@ -72,6 +72,11 @@ pub const PERSIST_FORCED_BUDGET: Duration = Duration::from_secs(15);
 /// an ephemeral container that is redeployed early still has a recent dump
 /// to restore.
 pub const BACKUP_FIRST_DELAY: Duration = Duration::from_secs(60);
+/// Delay before the one-shot user-content restore (attachments and Sends)
+/// after the vault starts. It runs before the first push, so a restored
+/// attachment is not mistaken for a deletion; the boot pass has already
+/// restored identity, keys, config, and certs.
+pub const BULK_RESTORE_FIRST_DELAY: Duration = Duration::from_secs(10);
 /// Delay before the first periodic state push, also measured from the vault
 /// starting: vaultwarden creates `/data/rsa_key.pem` during startup, so a
 /// push a little later is the first that can carry it. It runs before the

@@ -7,8 +7,9 @@
 //! | AdoptLineage | non-fatal (skips)                  | logged only                 |
 //! | RestoreDb    | exit 0 (clean boot abort)          | exit 1: never start the     |
 //! |              |                                    | vault on partial state      |
-//! | RestoreState | non-fatal (skips)                  | logged; continue            |
-//! |              |                                    | (fresh node / re-login)     |
+//! | RestoreState | non-fatal (skips)                  | logged; continue, but the   |
+//! |              |                                    | incomplete marker blocks    |
+//! |              |                                    | replacing critical entries  |
 //! | Tailscaled   | —                                  | exit 1: no Tailscale, no    |
 //! |              |                                    | reachable vault             |
 //! | DaemonWait   | exit 0 (clean boot abort)          | exit 1                      |
@@ -118,8 +119,18 @@ impl Boot {
                 Outcome::Next
             }
             Phase::RestoreState => {
-                if let Some(sync) = &self.cfg.sync {
-                    restore_state(sync, stopping);
+                // Only identity, keys, config, and certs: a large attachment
+                // tree must not delay tailscaled or the gate. The result is
+                // still important: a failed critical pull records the paths,
+                // and the push side refuses to replace their bucket copies.
+                if let Some(sync) = &self.cfg.sync
+                    && !restore_state(sync, stopping)
+                {
+                    log::err(
+                        "state restore: the critical subset is incomplete; the vault may \
+                         start, but pushes will not replace the affected bucket entries \
+                         until a later boot restores them",
+                    );
                 }
                 Outcome::Next
             }

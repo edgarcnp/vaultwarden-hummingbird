@@ -21,11 +21,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use super::backup::tick as backup_tick;
-use super::sync::{sync_state, wait_for_rsa_key};
+use super::sync::{restore_bulk, sync_state, wait_for_rsa_key};
 use super::{POLL, stopping};
 use crate::config::{
-    BACKUP_FIRST_DELAY, BACKUP_RUN_BUDGET, DbBackupConfig, SYNC_FIRST_DELAY, SYNC_RSA_WAIT,
-    SYNC_TIMEOUT, SyncConfig,
+    BACKUP_FIRST_DELAY, BACKUP_RUN_BUDGET, BULK_RESTORE_FIRST_DELAY, DbBackupConfig,
+    SYNC_FIRST_DELAY, SYNC_RSA_WAIT, SYNC_TIMEOUT, SyncConfig,
 };
 use crate::util::log;
 
@@ -84,6 +84,9 @@ pub(crate) struct Task {
     first_delay: Duration,
     /// Period between runs; `None` means no periodic runs.
     cadence: Option<Duration>,
+    /// Run exactly once at `first_delay`, then never again (the bulk
+    /// restore). Ignored when `cadence` is set.
+    once: bool,
     /// The periodic invocation.
     run: RunFn,
     /// The optional final flush at drain.
@@ -99,11 +102,34 @@ impl Task {
             name: "db backup",
             first_delay: BACKUP_FIRST_DELAY,
             cadence: Some(cfg.interval),
+            once: false,
             run: Box::new(move |token| {
                 let deadline = Instant::now() + BACKUP_RUN_BUDGET;
                 backup_tick(&periodic, || token.stopping() || Instant::now() >= deadline)
             }),
             finish: Some(Box::new(move |abort| backup_tick(&cfg, abort))),
+        }
+    }
+
+    /// The one-shot after-start restore of user content (attachments and
+    /// Sends). It runs before the first push, so a not-yet-restored file is
+    /// not mistaken for a deletion. No final flush: shutdown must not start
+    /// a potentially large pull.
+    pub(crate) fn restore(cfg: SyncConfig) -> Self {
+        Self {
+            name: "state restore",
+            first_delay: BULK_RESTORE_FIRST_DELAY,
+            cadence: None,
+            once: true,
+            run: Box::new(move |token| {
+                if !restore_bulk(&cfg, || token.stopping()) {
+                    log::err(
+                        "state restore: user content is incomplete; pushes will not \
+                         delete or replace the affected paths, and a later boot retries",
+                    );
+                }
+            }),
+            finish: None,
         }
     }
 
@@ -115,6 +141,7 @@ impl Task {
             name: "state sync",
             first_delay: SYNC_FIRST_DELAY,
             cadence: (!cfg.interval.is_zero()).then_some(cfg.interval),
+            once: false,
             run: Box::new({
                 // Only the first periodic push waits: the vault creates its
                 // signing key during startup, and a redeploy before the push
@@ -248,15 +275,21 @@ fn run(mut tasks: Vec<Task>, rx: Receiver<Command>, token: Arc<Token>) {
     let mut due: Vec<Option<Instant>> = tasks
         .iter()
         .map(|task| {
-            task.cadence
-                .and_then(|_| Instant::now().checked_add(task.first_delay))
+            if task.cadence.is_none() && !task.once {
+                return None;
+            }
+            Instant::now().checked_add(task.first_delay)
         })
         .collect();
     loop {
         let now = Instant::now();
         for (i, task) in tasks.iter_mut().enumerate() {
             if due[i].is_some_and(|at| now >= at) {
-                due[i] = task.cadence.and_then(|c| Instant::now().checked_add(c));
+                due[i] = if task.once {
+                    None
+                } else {
+                    task.cadence.and_then(|c| Instant::now().checked_add(c))
+                };
                 // A stop already observed means a drain is coming: never
                 // start new periodic work after it.
                 if token.stopping() {
@@ -361,6 +394,7 @@ mod tests {
             name: "test",
             first_delay: Duration::from_millis(10),
             cadence: Some(Duration::from_millis(10)),
+            once: false,
             run: Box::new(move |token| {
                 let give_up = Instant::now() + Duration::from_secs(3);
                 while !token.stopping() && Instant::now() < give_up {
@@ -409,6 +443,31 @@ mod tests {
         );
     }
 
+    /// A one-shot task runs at its first delay and is never rescheduled: the
+    /// bulk restore must not repeat on every reactor pass.
+    #[test]
+    fn a_once_task_runs_exactly_once() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&runs);
+        let reactor = Reactor::start(vec![Task {
+            name: "once",
+            first_delay: Duration::from_millis(10),
+            cadence: None,
+            once: true,
+            run: Box::new(move |_| {
+                flag.fetch_add(1, Ordering::SeqCst);
+            }),
+            finish: None,
+        }])
+        .expect("reactor starts")
+        .expect("one task schedules a reactor");
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the one-shot ran");
+        reactor.drain(Duration::from_millis(200), Duration::from_millis(100));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "and never ran again");
+    }
+
     /// A task without a cadence never runs periodically but still flushes at
     /// shutdown (the zero-interval state sync).
     #[test]
@@ -421,6 +480,7 @@ mod tests {
             name: "final-only",
             first_delay: Duration::ZERO,
             cadence: None,
+            once: false,
             run: Box::new(move |_| {
                 run_flag.fetch_add(1, Ordering::SeqCst);
             }),
@@ -447,6 +507,7 @@ mod tests {
             name: "slow",
             first_delay: Duration::from_secs(3600),
             cadence: None,
+            once: false,
             run: Box::new(|_| panic!("must not run periodically")),
             finish: Some(Box::new(|abort| {
                 let give_up = Instant::now() + Duration::from_secs(5);
@@ -459,6 +520,7 @@ mod tests {
             name: "next",
             first_delay: Duration::from_secs(3600),
             cadence: None,
+            once: false,
             run: Box::new(|_| panic!("must not run periodically")),
             finish: Some(Box::new(move |abort| {
                 assert!(!abort(), "the second task must get its own budget");
@@ -485,6 +547,7 @@ mod tests {
             name: "stuck",
             first_delay: Duration::from_secs(3600),
             cadence: Some(Duration::from_secs(3600)),
+            once: false,
             run: Box::new(|_| panic!("must not run periodically")),
             finish: Some(Box::new(move |abort| {
                 let give_up = Instant::now() + Duration::from_secs(5);
@@ -520,6 +583,7 @@ mod tests {
             name: "stuck",
             first_delay: Duration::from_secs(3600),
             cadence: Some(Duration::from_secs(3600)),
+            once: false,
             run: Box::new(|_| panic!("must not run periodically")),
             finish: Some(Box::new(move |abort| {
                 let start = Instant::now();

@@ -47,22 +47,36 @@ are size-checked only until the first push writes a manifest.
 Objects are immutable by construction. A changed file gets a new key, so an
 interrupted push can never overwrite the copy the previous manifest names.
 
-## Restore at boot
+## Restore
 
-The boot pass pulls what is missing. It never overwrites a newer local file.
+Restore runs in two passes. Both are fill-only: a file already on disk is never
+overwritten.
 
-- Every downloaded file is verified against the manifest's SHA-256 before it is
-  published. Legacy objects without a manifest are size-checked only.
-- Downloads are anchored on the parent directory descriptor, so a symlink
-  swapped into the tree after the check cannot redirect the write outside the
-  volume.
-- A partial pull is allowed: the next boot retries. The whole pass has a
-  30-minute budget.
-- A best-effort reconciliation lists the bucket once per boot. Unreferenced
-  objects (a crash between upload and manifest write) are pulled when the local
-  file is missing. A manifest entry whose object is gone or whose size changed
-  goes on a local repair list, so the next push re-uploads the local file
-  instead of trusting the stale entry.
+- **Before tailscaled starts**, the boot pass pulls the critical set: the node
+  identity, `rsa_key*`, `config.json`, and the certificate cache. A large
+  attachment tree cannot delay tailscaled or the public gate.
+- **Ten seconds after the vault starts**, a one-shot task pulls the bulk set:
+  `attachments/**` and `sends/**`. It runs ahead of the first push, so a
+  not-yet-restored file is not mistaken for a deletion.
+
+Every downloaded file is verified against the manifest's SHA-256 before it is
+published. Legacy objects without a manifest are size-checked only. Downloads
+are anchored on the parent directory descriptor, so a symlink swapped into the
+tree after the check cannot redirect the write outside the volume. The boot
+pass has a 30-minute budget; the bulk pass is bounded like a push.
+
+A best-effort reconciliation lists the bucket once per pass. Unreferenced
+objects (a crash between upload and manifest write) are pulled when the local
+file is missing. A manifest entry whose object is gone or whose size changed
+goes on a local repair list, so the next push re-uploads the local file
+instead of trusting the stale entry.
+
+A path the restore could not write, or a local replacement whose bytes do not
+match the bucket, is recorded in an identity-scoped incomplete-restore sidecar.
+While that record holds a critical path, pushes refuse to replace any
+non-deletable manifest entry; a marked bulk path is never tombstoned. The vault
+can start on partial state, but it cannot silently shadow the bucket's
+last-good identity or keys.
 
 ## Push
 
@@ -79,6 +93,9 @@ Only files whose content changed are uploaded. The hash and the upload read the
 same opened file, so a file changed mid-transfer is not committed. A local hash
 cache keyed by size, mtime, and ctime avoids re-hashing large files; a cached
 hash is only used to skip an upload, never to decide that bytes are correct.
+While the incomplete-restore record holds a path, that path is neither
+uploaded nor tombstoned; a critical-path failure blocks every non-deletable
+entry until a later restore succeeds.
 
 A quiet node costs one manifest read, one tombstone read, and one listing (the
 garbage-collection pass) per push, not a round of uploads.

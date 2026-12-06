@@ -102,7 +102,7 @@ layout. Config resolution follows, then these phases:
 | --- | --- | --- | --- |
 | `AdoptLineage` | With `SUPERVISOR_DB_BACKUP_ADOPT`, let a non-empty DB adopt the bucket's newest backup generation | skip | logged only |
 | `RestoreDb` | Restore the newest usable dump into an empty DB | exit `0` | exit `1`; never start on partial state |
-| `RestoreState` | Pull missing durable files from S3 | skip | log and continue |
+| `RestoreState` | Pull missing boot-critical files from S3 (identity, `rsa_key*`, `config.json`, certs) | log and continue | log and continue; an incomplete record blocks replacing those bucket entries |
 | `Tailscaled` | Start the daemon | exit `0` | exit `1` |
 | `DaemonWait` | Wait for the LocalAPI socket | exit `0` | exit `1` |
 | `TailscaleUp` | Join the tailnet and push the identity | exit `0` | exit `1` |
@@ -110,7 +110,9 @@ layout. Config resolution follows, then these phases:
 | Vault | Run the vault watch loop for the container's lifetime | owns shutdown | exits with the vault's code |
 
 No Tailscale, no vault. A boot-phase failure tears down what exists and exits
-without a final state push: nothing durable has changed yet.
+without a final state push: nothing durable has changed yet. Attachments and
+Sends are restored by a one-shot maintenance task ten seconds after the vault
+starts, so user content never delays the boot.
 
 ## Shutdown
 

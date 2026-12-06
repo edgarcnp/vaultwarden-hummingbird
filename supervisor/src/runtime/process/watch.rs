@@ -64,6 +64,10 @@ pub fn start_vw(cfg: &Config, tsd: Handle) -> ! {
         tasks.push(Task::backup(backup));
     }
     if let Some(sync) = cfg.sync.clone() {
+        // Restore user content once, shortly after start and ahead of the
+        // first push: attachments and Sends are not boot-critical, but a
+        // not-yet-restored file must not look like a deletion to the push.
+        tasks.push(Task::restore(sync.clone()));
         // First push on a short delay, not a full interval: vaultwarden
         // only creates /data/rsa_key.pem once it has started, and the boot
         // push ran before it existed. This is the push that preserves the

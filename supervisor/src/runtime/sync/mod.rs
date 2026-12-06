@@ -16,4 +16,4 @@ mod tombstone;
 mod test_support;
 
 pub use push::{sync_state, wait_for_rsa_key};
-pub use state::restore_state;
+pub use state::{restore_bulk, restore_state};

@@ -664,6 +664,156 @@ fn a_hash_mismatch_marks_the_path_for_repair() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The boot pass restores identity, keys, config, and certs only; user
+/// content (attachments/sends) is pulled by the after-start bulk task.
+#[test]
+fn boot_restore_is_critical_only_and_bulk_runs_later() {
+    let root = std::env::temp_dir().join(format!("vw-sup-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let key = b"key";
+    let content = b"attachment";
+    let sha_key = crate::util::hash::sha256_bytes(key);
+    let sha_content = crate::util::hash::sha256_bytes(content);
+    let manifest = format!(
+        "v1\n{sha_key} {} rsa_key\n{sha_content} {} attachments/x\n",
+        key.len(),
+        content.len()
+    );
+    let key_object = format!("objects/rsa_key/{sha_key}");
+    let content_object = format!("objects/attachments/x/{sha_content}");
+    let (endpoint, _seen) = fake_bucket(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && path.ends_with("/manifest") {
+            (200, manifest.clone().into_bytes())
+        } else if line.starts_with("GET") && path.ends_with("/tombstones") {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && path.ends_with(&key_object) {
+            (200, key.to_vec())
+        } else if line.starts_with("GET") && path.ends_with(&content_object) {
+            (200, content.to_vec())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, empty_listing())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    let cfg = sync_cfg(&endpoint);
+
+    assert!(restore_critical_at(&Roots::one(&root), &cfg, || false));
+    assert!(root.join("rsa_key").exists(), "the signing key is critical");
+    assert!(
+        !root.join("attachments/x").exists(),
+        "user content must not block the boot"
+    );
+
+    assert!(restore_bulk_at(&Roots::one(&root), &cfg, || false));
+    assert_eq!(
+        std::fs::read(root.join("attachments/x")).unwrap(),
+        content,
+        "the bulk task fills the user content after the vault starts"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A failed critical pull is recorded, and the next push refuses to
+/// replace a non-deletable manifest entry while the record exists: the
+/// vault may have generated a replacement key that must not shadow the
+/// bucket's last-good copy.
+#[test]
+fn a_failed_critical_restore_blocks_identity_replacement() {
+    let root = std::env::temp_dir().join(format!("vw-sup-hard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let old = "a".repeat(64);
+    let manifest = format!("v1\n{old} 6 rsa_key\n");
+    let (endpoint, seen) = fake_bucket(move |line| {
+        let path = req_path(line);
+        if line.starts_with("GET") && path.ends_with("/manifest") {
+            (200, manifest.clone().into_bytes())
+        } else if line.starts_with("GET") && path.ends_with("/tombstones") {
+            (404, Vec::new())
+        } else if line.starts_with("GET") && line.contains("list-type=2") {
+            (200, empty_listing())
+        } else if line.starts_with("PUT") {
+            (200, Vec::new())
+        } else {
+            (404, Vec::new())
+        }
+    });
+    let cfg = sync_cfg(&endpoint);
+
+    assert!(!restore_critical_at(&Roots::one(&root), &cfg, || false));
+    assert!(
+        read_incomplete(&root, &cfg).contains("rsa_key"),
+        "the failed critical target is recorded"
+    );
+
+    // The vault starts and creates its own signing key; the push must not
+    // replace the bucket's copy while the restore is incomplete.
+    std::fs::write(root.join("rsa_key"), b"newkey").unwrap();
+    assert!(
+        !sync_state_at(&Roots::one(&root), &cfg, || false),
+        "the push must report that it could not replace the identity"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        !seen
+            .iter()
+            .any(|l| l.starts_with("PUT") && req_path(l).contains("/objects/rsa_key/")),
+        "the replacement key must not be uploaded: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A bucket that cannot even be reached leaves a conservative sentinel:
+/// without the listing, the pass cannot name the paths it failed to restore,
+/// so pushes must assume the critical set is unresolved.
+#[test]
+fn an_unreachable_restore_records_a_scope_sentinel() {
+    let root = std::env::temp_dir().join(format!("vw-sup-sentinel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = sync_cfg("http://127.0.0.1:1");
+    assert!(!restore_critical_at(&Roots::one(&root), &cfg, || false));
+    assert!(
+        read_incomplete(&root, &cfg).contains(super::CRITICAL_SENTINEL),
+        "the critical pass records its sentinel"
+    );
+    assert!(!restore_bulk_at(&Roots::one(&root), &cfg, || false));
+    let record = read_incomplete(&root, &cfg);
+    assert!(record.contains(super::CRITICAL_SENTINEL));
+    assert!(
+        record.contains(super::BULK_SENTINEL),
+        "the bulk pass records its own sentinel"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The incomplete-restore record is sidecar state, scoped to the remote
+/// identity like every other sidecar.
+#[test]
+fn the_incomplete_restore_record_round_trips_per_identity() {
+    let root = std::env::temp_dir().join(format!("vw-sup-inc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg = sync_cfg("http://127.0.0.1:1");
+    let other = sync_cfg("http://127.0.0.1:2");
+    let paths: BTreeSet<String> = ["rsa_key", "attachments/x"]
+        .map(String::from)
+        .into_iter()
+        .collect();
+    write_incomplete(&root, &cfg, &paths);
+    assert_eq!(read_incomplete(&root, &cfg), paths);
+    assert!(
+        read_incomplete(&root, &other).is_empty(),
+        "another remote identity must not inherit the record"
+    );
+    write_incomplete(&root, &cfg, &BTreeSet::new());
+    assert!(read_incomplete(&root, &cfg).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A manifest is bucket-controlled; entries outside the durable set must
 /// be ignored rather than pulled into the vault or backup namespace.
 #[test]

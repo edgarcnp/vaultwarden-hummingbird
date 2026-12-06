@@ -52,7 +52,7 @@ use crate::util::fs::{create_real_dirs, read_capped, write_atomic};
 use crate::util::log;
 
 use super::manifest::{MANIFEST_NAME, MAX_MANIFEST_BYTES, Manifest};
-use super::synced::{DOWNLOAD_MODE, Roots, clear_partials, is_synced_file};
+use super::synced::{DOWNLOAD_MODE, Roots, clear_partials, is_bulk, is_synced_file};
 use super::tombstone::{MAX_TOMBSTONES_BYTES, TOMBSTONES_NAME, Tombstones};
 
 /// Build the client for one sync run; a construction failure is a
@@ -106,6 +106,62 @@ pub(super) fn write_repair(root: &Path, cfg: &SyncConfig, rels: &BTreeSet<String
     }
     if let Err(e) = write_atomic(&path.to_string_lossy(), text.as_bytes(), 0o600) {
         log::err(&format!("state sync: cannot record the repair list ({e})"));
+    }
+}
+
+/// Local record of paths a restore could not put on disk (or could not
+/// prove equal to the bucket). While a path is listed, a push must not
+/// replace its manifest entry or tombstone it: the vault may have created
+/// a replacement (a fresh signing key, a new node identity) that would
+/// otherwise shadow the bucket's last-good copy.
+pub(super) fn incomplete_path(root: &Path, cfg: &SyncConfig) -> std::path::PathBuf {
+    root.join(cfg.sidecar_name("sync-incomplete"))
+}
+
+/// The record is a sidecar, not user input: cap and no-follow it.
+const MAX_INCOMPLETE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Sentinel recorded when the critical pass could not even reach the bucket,
+/// so it could not enumerate the paths it failed to restore. While present,
+/// every non-deletable push is blocked.
+pub(super) const CRITICAL_SENTINEL: &str = ".critical-restore";
+/// Sentinel recorded when the bulk pass could not reach the bucket, so no
+/// attachment could be proven present. While present, no deletable path is
+/// tombstoned.
+pub(super) const BULK_SENTINEL: &str = ".bulk-restore";
+
+/// Read the incomplete-restore record; a missing or unreadable sidecar is
+/// empty.
+pub(super) fn read_incomplete(root: &Path, cfg: &SyncConfig) -> BTreeSet<String> {
+    read_capped(
+        &incomplete_path(root, cfg).to_string_lossy(),
+        MAX_INCOMPLETE_BYTES,
+    )
+    .map(|text| text.lines().map(str::to_string).collect())
+    .unwrap_or_default()
+}
+
+/// Rewrite the incomplete-restore record; an empty set removes the file.
+/// Best-effort: a failed write leaves the previous record, which is the
+/// conservative direction (it only blocks pushes).
+pub(super) fn write_incomplete(root: &Path, cfg: &SyncConfig, rels: &BTreeSet<String>) {
+    let path = incomplete_path(root, cfg);
+    if rels.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    let mut text = String::new();
+    for rel in rels {
+        if rel.chars().any(char::is_control) {
+            continue;
+        }
+        text.push_str(rel);
+        text.push('\n');
+    }
+    if let Err(e) = write_atomic(&path.to_string_lossy(), text.as_bytes(), 0o600) {
+        log::err(&format!(
+            "state sync: cannot record the incomplete-restore list ({e})"
+        ));
     }
 }
 
@@ -307,6 +363,7 @@ fn reconcile_objects(
     roots: &Roots,
     client: &Client,
     cfg: &SyncConfig,
+    scope: RestoreScope,
     manifest: Option<&Manifest>,
     tombstones: &Tombstones,
     abort: &impl Fn() -> bool,
@@ -325,7 +382,10 @@ fn reconcile_objects(
         let Some((rel, sha256)) = split_object_key(&item.key, cfg.prefix()) else {
             continue;
         };
-        if tombstones.contains(rel) || !is_synced_file(rel, cfg.state_file.as_deref()) {
+        if tombstones.contains(rel)
+            || !is_synced_file(rel, cfg.state_file.as_deref())
+            || !scope.includes(rel)
+        {
             continue;
         }
         if manifest.is_some_and(|manifest| manifest.get(rel).is_some()) {
@@ -385,7 +445,7 @@ fn reconcile_objects(
             if abort() {
                 break;
             }
-            if tombstones.contains(rel) {
+            if tombstones.contains(rel) || !scope.includes(rel) {
                 continue;
             }
             let object = format!("{}{}", cfg.prefix(), object_key(rel, &entry.sha256));
@@ -432,19 +492,112 @@ struct Target {
     sha256: Option<String>,
 }
 
-/// Pull synced files from the bucket into their local volumes at boot, before
-/// tailscaled starts. Fill-only, and every manifest entry is hash-verified
-/// before it is published; only keys inside the synced set are written.
+/// Which half of the durable set a restore pass owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RestoreScope {
+    /// Everything (tests and explicit reconciliation).
+    #[cfg(test)]
+    All,
+    /// Identity, signing keys, config, and certs: the boot pass, before
+    /// tailscaled starts.
+    Critical,
+    /// Attachments and Sends: the after-start task, so user content never
+    /// delays the gate.
+    Bulk,
+}
+
+impl RestoreScope {
+    /// Whether this pass owns `rel`.
+    fn includes(self, rel: &str) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::All => true,
+            Self::Critical => !is_bulk(rel),
+            Self::Bulk => is_bulk(rel),
+        }
+    }
+
+    /// The name used in log lines.
+    fn label(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Self::All => "state",
+            Self::Critical => "critical state",
+            Self::Bulk => "user content",
+        }
+    }
+
+    /// The sentinel recorded when this pass cannot even reach the bucket.
+    fn sentinel(self) -> Option<&'static str> {
+        match self {
+            Self::Critical => Some(CRITICAL_SENTINEL),
+            Self::Bulk => Some(BULK_SENTINEL),
+            #[cfg(test)]
+            Self::All => None,
+        }
+    }
+}
+
+/// Pull boot-critical files (identity, `rsa_key*`, `config.json`, certs) from
+/// the bucket before tailscaled starts. Fill-only, and every manifest entry is
+/// hash-verified before it is published; only keys inside the synced set are
+/// written. Attachments and Sends are left for [`restore_bulk`].
 pub fn restore_state(cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + BOOT_RESTORE_BUDGET;
-    restore_state_at(&Roots::production(), cfg, || {
+    restore_scoped_at(&Roots::production(), cfg, RestoreScope::Critical, || {
         abort() || Instant::now() >= deadline
     })
 }
 
-/// [`restore_state`] with explicit roots (tests use a scratch directory).
-fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
+/// Pull user content (attachments and Sends) after the vault starts. Bounded
+/// by the same budget as one push; a stop request aborts it.
+pub fn restore_bulk(cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + crate::config::SYNC_RUN_BUDGET;
+    restore_scoped_at(&Roots::production(), cfg, RestoreScope::Bulk, || {
+        abort() || Instant::now() >= deadline
+    })
+}
+
+/// [`restore_state`]/[`restore_bulk`] with explicit roots (tests use a
+/// scratch directory).
+#[cfg(test)]
+pub(super) fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
+    restore_scoped_at(roots, cfg, RestoreScope::All, abort)
+}
+
+/// The boot-critical half, with explicit roots.
+#[cfg(test)]
+pub(super) fn restore_critical_at(
+    roots: &Roots,
+    cfg: &SyncConfig,
+    abort: impl Fn() -> bool,
+) -> bool {
+    restore_scoped_at(roots, cfg, RestoreScope::Critical, abort)
+}
+
+/// The user-content half, with explicit roots.
+#[cfg(test)]
+pub(super) fn restore_bulk_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -> bool {
+    restore_scoped_at(roots, cfg, RestoreScope::Bulk, abort)
+}
+
+fn restore_scoped_at(
+    roots: &Roots,
+    cfg: &SyncConfig,
+    scope: RestoreScope,
+    abort: impl Fn() -> bool,
+) -> bool {
+    // The record survives across passes: the boot pass keeps what a previous
+    // bulk failure left, and vice versa.
+    let mut incomplete = read_incomplete(&roots.state, cfg);
+    let unreachable = |incomplete: &mut BTreeSet<String>| {
+        if let Some(sentinel) = scope.sentinel() {
+            incomplete.insert(sentinel.to_string());
+        }
+        write_incomplete(&roots.state, cfg, incomplete);
+    };
     let Some(client) = build(cfg) else {
+        unreachable(&mut incomplete);
         return false;
     };
     // A partial left by a dead transfer must not be resumed against
@@ -479,12 +632,14 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
                 "state sync: cannot read the tombstone list ({e}); refusing \
                  the state pull this run"
             ));
+            unreachable(&mut incomplete);
             return false;
         }
     };
     let targets: Vec<Target> = match &manifest {
         Some(manifest) => manifest
             .iter()
+            .filter(|(rel, _)| scope.includes(rel))
             .map(|(rel, entry)| Target {
                 rel: rel.clone(),
                 size: Some(entry.size),
@@ -496,6 +651,7 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
                 Ok(l) => l,
                 Err(e) => {
                     log::err(&format!("state sync: pull failed ({e}); continuing"));
+                    unreachable(&mut incomplete);
                     return false;
                 }
             };
@@ -517,7 +673,7 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
                 }
                 // The prefix is shared with DB backups and may contain
                 // provider metadata; only the durable set is pulled.
-                if !is_synced_file(rel, cfg.state_file.as_deref()) {
+                if !is_synced_file(rel, cfg.state_file.as_deref()) || !scope.includes(rel) {
                     continue;
                 }
                 targets.push(Target {
@@ -535,13 +691,16 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
     let mut deleted = 0usize;
     let mut invalid_pulls: BTreeSet<String> = BTreeSet::new();
     for target in targets {
+        let was_incomplete = incomplete.contains(&target.rel);
         if tombstones.contains(&target.rel) {
+            incomplete.remove(&target.rel);
             deleted += 1;
             continue;
         }
         if abort() {
-            // The pull is incomplete; false is the honest result (the boot
-            // caller ignores it, but the contract is not "success").
+            // The pull is incomplete; false is the honest result, and the
+            // record must survive for the push guard.
+            write_incomplete(&roots.state, cfg, &incomplete);
             return false;
         }
         if !is_synced_file(&target.rel, cfg.state_file.as_deref()) {
@@ -555,6 +714,12 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
         let local_path = roots.local(&target.rel, cfg.state_file.as_deref());
         let local = local_path.to_string_lossy().into_owned();
         if !should_pull(Path::new(&local)) {
+            // Fill-only: the local copy wins. If it was recorded incomplete,
+            // clear the block only when it now matches the bucket's hash; a
+            // locally generated replacement key must keep blocking pushes.
+            if was_incomplete && local_matches(&local, &target) {
+                incomplete.remove(&target.rel);
+            }
             kept += 1;
             continue;
         }
@@ -571,6 +736,7 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
                 "state sync: cannot create the parent of {}: {e}",
                 log::sanitize(&target.rel)
             ));
+            incomplete.insert(target.rel.clone());
             ok = false;
             continue;
         }
@@ -620,6 +786,7 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
             };
         match result {
             Ok(()) => {
+                incomplete.remove(&target.rel);
                 pulled += 1;
                 log::info(&format!("state sync: pulled {}", target.rel));
             }
@@ -627,6 +794,9 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
                 // A hash/size failure means the bucket copy is not the one
                 // the manifest describes. Mark it for a forced re-upload;
                 // a presence/size-only reconciliation must not clear that.
+                // It also stays blocking: the local file (if any) must not
+                // replace the bucket entry until a pull succeeds.
+                incomplete.insert(target.rel.clone());
                 if invalid {
                     invalid_pulls.insert(target.rel.clone());
                 }
@@ -643,7 +813,21 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
     // Recover objects the manifest does not name (a crash between the PUT
     // and the manifest write, or an unreadable manifest), and note any
     // referenced object the bucket no longer holds.
-    pulled += reconcile_objects(roots, &client, cfg, manifest.as_ref(), &tombstones, &abort);
+    pulled += reconcile_objects(
+        roots,
+        &client,
+        cfg,
+        scope,
+        manifest.as_ref(),
+        &tombstones,
+        &abort,
+    );
+    if ok && let Some(sentinel) = scope.sentinel() {
+        // The pass completed: the "could not reach the bucket" block is
+        // gone; any specific path failures remain recorded above.
+        incomplete.remove(sentinel);
+    }
+    write_incomplete(&roots.state, cfg, &incomplete);
     if deleted > 0 {
         log::info(&format!(
             "state sync: skipped {deleted} intentionally deleted path(s)"
@@ -651,11 +835,21 @@ fn restore_state_at(roots: &Roots, cfg: &SyncConfig, abort: impl Fn() -> bool) -
     }
     if ok && pulled + kept + deleted > 0 {
         log::info(&format!(
-            "state sync: pull ok ({}, {pulled} new, {kept} kept, {deleted} deleted)",
+            "state sync: {} pull ok ({}, {pulled} new, {kept} kept, {deleted} deleted)",
+            scope.label(),
             cfg.remote
         ));
     }
     ok
+}
+
+/// Whether a local file's content matches the manifest target's hash. A
+/// listing-only target has no hash and cannot prove a match.
+fn local_matches(local: &str, target: &Target) -> bool {
+    match target.sha256.as_deref() {
+        Some(sha256) => crate::util::hash::sha256_file(local).is_ok_and(|hash| hash == sha256),
+        None => false,
+    }
 }
 
 #[cfg(test)]

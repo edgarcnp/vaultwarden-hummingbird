@@ -96,6 +96,14 @@ pub(super) fn is_deletable(rel: &str) -> bool {
     rel == "config.json" || rel.starts_with("attachments/") || rel.starts_with("sends/")
 }
 
+/// Whether a synced path is user content restored after the vault starts.
+/// The boot pass restores identity, keys, config, and certs only, so a large
+/// attachment tree cannot delay Tailscale or the gate; the bulk task fills
+/// these paths once the vault is running.
+pub(super) fn is_bulk(rel: &str) -> bool {
+    rel.starts_with("attachments/") || rel.starts_with("sends/")
+}
+
 /// Whether a bucket-relative path is inside the durable set. Traversal,
 /// absolute paths, control characters, and `.vw-part` staging names never pass;
 /// a user `.part` file does, and a custom state file only as a direct child.
