@@ -9,6 +9,7 @@ use std::process::exit;
 use std::time::Duration;
 
 use nix::sys::signal::Signal;
+use nix::sys::wait::WaitStatus;
 
 use crate::config::{Config, PERSIST_BUDGET, PERSIST_FORCED_BUDGET};
 use crate::runtime::{
@@ -91,34 +92,36 @@ pub fn start_vw(cfg: &Config, tsd: Handle) -> ! {
 
     let code = 'watch: loop {
         // Exits are delivered by the reaper hub into each child's slot;
-        // the loop only reads. vw's exit is its own verdict; tsd's death
-        // tears everything down.
-        if let Some(raw) = vw.status() {
-            break 'watch exit_code(raw);
-        }
-        if tsd.status().is_some() {
-            // Tailscale is the only way in: no daemon, no reachable
-            // vault. Tear everything down; the orchestrator restarts.
-            log::err(
-                "tailscaled exited unexpectedly; shutting down (restart to restore Tailscale)",
-            );
-            signal_child(&vw, Signal::SIGTERM);
-            break 'watch 1;
-        }
-        if take_stop() {
-            log::info("stop requested; terminating children");
-            // Tell the reactor before teardown, not after: an in-flight
-            // tick must observe the monotonic stop while children are
-            // reaped, and the drain below then flushes on the same thread.
-            if let Some(reactor) = &reactor {
-                reactor.stop();
+        // the loop only reads. The precedence is a pure function so it is
+        // testable: the vault's own verdict, then Tailscale's death, then
+        // an operator stop.
+        match decide(vw.status(), tsd.status(), take_stop()) {
+            Decision::Continue => {}
+            Decision::Vault(raw) => break 'watch exit_code(raw),
+            Decision::Tailscaled => {
+                // Tailscale is the only way in: no daemon, no reachable
+                // vault. Tear everything down; the orchestrator restarts.
+                log::err(
+                    "tailscaled exited unexpectedly; shutting down (restart to restore Tailscale)",
+                );
+                signal_child(&vw, Signal::SIGTERM);
+                break 'watch 1;
             }
-            signal_child(&tsd, Signal::SIGTERM);
-            signal_child(&vw, Signal::SIGTERM);
-            break 'watch match reap_until_gone(&vw, TERM_GRACE) {
-                Gone::Reaped(raw) => exit_code(raw),
-                _ => 1,
-            };
+            Decision::Stop => {
+                log::info("stop requested; terminating children");
+                // Tell the reactor before teardown, not after: an in-flight
+                // tick must observe the monotonic stop while children are
+                // reaped, and the drain below then flushes on the same thread.
+                if let Some(reactor) = &reactor {
+                    reactor.stop();
+                }
+                signal_child(&tsd, Signal::SIGTERM);
+                signal_child(&vw, Signal::SIGTERM);
+                break 'watch match reap_until_gone(&vw, TERM_GRACE) {
+                    Gone::Reaped(raw) => exit_code(raw),
+                    _ => 1,
+                };
+            }
         }
         std::thread::sleep(POLL);
     };
@@ -130,6 +133,36 @@ pub fn start_vw(cfg: &Config, tsd: Handle) -> ! {
         reactor.stop();
     }
     shutdown(Some(tsd), Some(vw), code, reactor)
+}
+
+/// What the watch loop should do after one pass.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// Neither child exited and no stop was requested.
+    Continue,
+    /// The vault exited with this status: its own verdict.
+    Vault(WaitStatus),
+    /// Tailscaled died while the vault was alive: tear everything down.
+    Tailscaled,
+    /// An operator stop was observed.
+    Stop,
+}
+
+/// Watch-loop precedence: a vault exit is its own verdict even when
+/// Tailscale died or a stop arrived in the same pass, so the container
+/// reports the vault's actual code. Otherwise Tailscale's death wins over a
+/// stop because it is a failure, not a clean shutdown.
+fn decide(vw: Option<WaitStatus>, tsd: Option<WaitStatus>, stop: bool) -> Decision {
+    if let Some(raw) = vw {
+        return Decision::Vault(raw);
+    }
+    if tsd.is_some() {
+        return Decision::Tailscaled;
+    }
+    if stop {
+        return Decision::Stop;
+    }
+    Decision::Continue
 }
 
 /// Send SIGTERM to every supplied child group. Repeated TERMs and
@@ -188,9 +221,30 @@ mod tests {
     use std::process::Command;
     use std::time::Duration;
 
+    use nix::unistd::Pid;
+
     use crate::runtime::spawn;
 
     use super::*;
+
+    /// The vault's own exit code wins over a simultaneous Tailscale death
+    /// or stop; Tailscale's death wins over a clean stop.
+    #[test]
+    fn watch_precedence_is_vault_then_tailscale_then_stop() {
+        let vault = WaitStatus::Exited(Pid::from_raw(10), 3);
+        let daemon = WaitStatus::Signaled(Pid::from_raw(11), Signal::SIGTERM, false);
+        assert_eq!(
+            decide(Some(vault), Some(daemon), true),
+            Decision::Vault(vault)
+        );
+        assert_eq!(
+            decide(None, Some(daemon), true),
+            Decision::Tailscaled,
+            "a daemon death is a failure, not a clean stop"
+        );
+        assert_eq!(decide(None, None, true), Decision::Stop);
+        assert_eq!(decide(None, None, false), Decision::Continue);
+    }
 
     /// A live vault passed straight to teardown (the reactor-start-failure
     /// path) must get SIGTERM. The shell exits 0 only if it observes TERM;
