@@ -4,8 +4,8 @@ A release is a tag. The tag must match the `version` in
 `supervisor/Cargo.toml`; the publish workflow verifies it.
 
 ```sh
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 Or run `publish.yml` by hand. A tag push publishes both architectures, their
@@ -42,12 +42,12 @@ scripts/prune-image-versions.sh --keep 3 --dry-run
 ## Verify a release
 
 ```sh
-podman manifest inspect ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.2.0
-podman pull ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.2.0
+podman manifest inspect ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.3.0
+podman pull ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.3.0
 podman image inspect --format '{{json .Config.Healthcheck}}' \
-  ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.2.0
+  ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.3.0
 podman image inspect --format '{{.Labels}}' \
-  ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.2.0
+  ghcr.io/edgarcnp/vaultwarden-hummingbird:v1.3.0
 ```
 
 The labels should name the release version and the tagged commit, not the
