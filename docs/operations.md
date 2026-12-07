@@ -113,8 +113,9 @@ All retained images (the three newest tags) use the current `/data` + `/state`
 layout. There is no on-boot layout migration; volumes created before v1.2 are
 not supported.
 
-Pin a version tag for production. The registry keeps the three newest releases
-plus `:latest`; older tags are pruned after each release.
+Pin a version tag for production, or the `sha-<12>` commit tag for an exact
+build. The registry keeps the three newest releases plus `:latest`; older tags
+are pruned after each release.
 
 ### Rolling back
 

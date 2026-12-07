@@ -8,11 +8,12 @@
 # is a pointer to a manifest, so a version is pruned whole or not at all.
 # That is why this script decides on versions and prints the tags they carry.
 #
-# What a release owns: a tag `X.Y.Z` (or `X.Y.Z-<prerelease>`; publish.yml
-# strips the `v` from the git tag), the two per-arch tags `vX.Y.Z-amd64` and
-# `vX.Y.Z-arm64`, and the attestation index tagged `sha256-<digest of the
-# manifest list>`. The newest list also carries `:latest`, which therefore
-# never falls into the prune set.
+# What a release owns: the manifest tag `X.Y.Z` (or `X.Y.Z-<prerelease>`;
+# publish.yml strips the `v` from the git tag), the two per-arch tags
+# `X.Y.Z-amd64` and `X.Y.Z-arm64` (older releases carry the `v` prefix), the
+# commit alias `sha-<12>` on the same manifest, and the attestation index
+# tagged `sha256-<digest of the manifest list>`. The newest stable list also
+# carries `:latest`, which therefore never falls into the prune set.
 #
 # Safety: a version carrying tags is deleted only when *all* of them are in the
 # computed prune set, so a tag the script cannot attribute - a manual
@@ -210,11 +211,16 @@ else
 fi
 
 # A release tag: X.Y.Z, with an optional prerelease suffix (publish.yml
-# publishes the git tag with its `v` stripped, `main` on a manual dispatch).
+# publishes the git tag with its `v` stripped, `main` on a manual dispatch;
+# the same manifest also carries the `sha-<12>` commit alias). Per-arch tags
+# have the same shape (`X.Y.Z-amd64`), so exclude them: only the manifest
+# tag defines a release. Keep the suffix list in sync with the publish
+# workflow's build matrix.
 release_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 
 releases=$(jq -r '.[].metadata.container.tags[]?' "$tmpdir/versions.json" |
-  grep -E "$release_re" | sort -u | sort -V || true)
+  grep -E "$release_re" | grep -vE -- '-(amd64|arm64)$' |
+  sort -u | sort -V || true)
 total_releases=$(grep -c . <<<"$releases" || true)
 
 # No release tag at all usually means the package name or the owner is wrong.
@@ -233,10 +239,18 @@ prune_tags="$tmpdir/prune-tags.txt"
 : >"$prune_tags"
 while read -r release; do
   [ -n "$release" ] || continue
-  printf '%s\n' "$release" "v$release-amd64" "v$release-arm64" >>"$prune_tags"
+  # Both forms: releases before the tag cleanup published `vX.Y.Z-amd64`.
+  printf '%s\n' "$release" "$release-amd64" "$release-arm64" \
+    "v$release-amd64" "v$release-arm64" >>"$prune_tags"
   digest=$(manifest_digest "$release") || digest=
   if [ -n "$digest" ]; then
     printf 'sha256-%s\n' "${digest#sha256:}" >>"$prune_tags"
+    # The commit alias names the same manifest version; include it so a
+    # version carrying `sha-<12>` is still attributable as a release.
+    jq -r --arg d "$digest" \
+      '.[] | select(.name == $d) | .metadata.container.tags[]?' \
+      "$tmpdir/versions.json" |
+      grep -E '^sha-[0-9a-f]{7,40}$' >>"$prune_tags" || true
   else
     echo "prune: warning: no manifest digest for tag $release; its attestation version stays" >&2
   fi
@@ -274,7 +288,7 @@ while read -r tag; do
   [ -n "$tag" ] || continue
   case $tag in
     sha256-* | [0-9]*) : ;;
-    *) continue ;; # per-arch tags, `latest`, a dispatch's `main`: nothing to protect
+    *) continue ;; # per-arch, `sha-<12>`, `latest`, a dispatch's `main`: nothing to protect
   esac
   # An index this run deletes protects nothing, so a rehearsal sees exactly
   # what the run would do.
