@@ -4,8 +4,8 @@ A release is a tag. The tag must match the `version` in
 `supervisor/Cargo.toml`; the publish workflow verifies it.
 
 ```sh
-git tag v1.3.0
-git push origin v1.3.0
+git tag v1.3.1
+git push origin v1.3.1
 ```
 
 Or run `publish.yml` by hand. A tag push publishes both architectures, their
@@ -51,7 +51,7 @@ scripts/prune-image-versions.sh --keep 3 --dry-run
 ## Verify a release
 
 ```sh
-TAG=v1.3.0   # the release being verified
+TAG=v1.3.1   # the release being verified
 VER=${TAG#v}
 SHA12=$(git rev-parse --short=12 "$TAG")
 podman manifest inspect "ghcr.io/edgarcnp/vaultwarden-hummingbird:$VER"
