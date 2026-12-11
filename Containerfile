@@ -29,7 +29,7 @@ ARG TAILSCALE_SHA256_ARM64=60f9338104b1fef6cb1a9bfc2343ada46af245f31ec725851df26
 # the -openssl variant (ships libssl/libcrypto, so the runtime needs no
 # hand-copied OpenSSL from the builder).
 
-ARG BUILDER_IMAGE=registry.access.redhat.com/hi/rust:latest-builder@sha256:c08724a573663e86a016d0132abe8034e0eeac53fd0ce595f449f54017ca1646
+ARG BUILDER_IMAGE=registry.access.redhat.com/hi/rust:latest-builder@sha256:cb1b611ddec03a4441619031af69912ebf148e43af8469af27ab07eb968db160
 ARG RUNTIME_IMAGE=registry.access.redhat.com/hi/core-runtime:latest-openssl@sha256:3a684e9a272a1f56d5455546bea9946289aeb73e5a8db4fb34eca3f72cf2572f
 
 # BUILD KNOB — the authoritative doc for the build arg; override with
