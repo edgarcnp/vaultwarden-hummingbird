@@ -8,8 +8,8 @@ use vh_domain::ctx::{Cancel, Ctx};
 use vh_domain::ports::ObjectStore;
 use vh_domain::time::Clock;
 
-use crate::backup_engine::BackupEngine;
-use crate::sync_engine::{RestoreScope, SyncEngine};
+use crate::backup_engine::{BackupEngine, BackupOutcome, RestoreOutcome};
+use crate::sync_engine::{RestoreScope, SyncEngine, SyncOutcome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskKind {
@@ -25,23 +25,41 @@ struct Task {
     next: Instant,
 }
 
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+}
+
 pub struct Reactor {
     cancel: Cancel,
     wake: Arc<(Mutex<bool>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Reactor {
-    pub fn spawn(settings: &Settings, store: Arc<dyn ObjectStore>, clock: Arc<dyn Clock>) -> Self {
+    pub fn spawn(
+        settings: &Settings,
+        store: Arc<dyn ObjectStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         let tasks = build_tasks(settings);
         let cancel = Cancel::new();
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_cancel = cancel.clone();
         let thread_wake = Arc::clone(&wake);
+        let thread_done = Arc::clone(&done);
         let thread_settings = settings.clone();
         let join = std::thread::Builder::new()
             .name("vh-reactor".into())
             .spawn(move || {
+                let _done = DoneGuard(thread_done);
                 reactor_loop(
                     &thread_settings,
                     store,
@@ -51,33 +69,88 @@ impl Reactor {
                     thread_wake,
                 );
             })
-            .ok();
-        Self { cancel, wake, join }
+            .map_err(|e| format!("cannot start reactor thread: {e}"))?;
+        Ok(Self {
+            cancel,
+            wake,
+            done,
+            join: Some(join),
+        })
     }
 
-    pub fn stop(mut self) {
+    pub fn stop(self) {
+        self.stop_bounded(Duration::from_secs(5));
+    }
+
+    pub fn stop_bounded(mut self, timeout: Duration) {
         self.cancel.cancel();
         let (lock, cv) = &*self.wake;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cv.notify_all();
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        let (done_lock, done_cv) = &*self.done;
+        let mut done = done_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now().checked_add(timeout);
+        while !*done {
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => Duration::from_millis(50),
+            };
+            if left.is_zero() {
+                break;
+            }
+            let (guard, _) = done_cv
+                .wait_timeout(done, left)
+                .unwrap_or_else(PoisonError::into_inner);
+            done = guard;
+        }
+        let finished = *done;
+        drop(done);
+        if finished {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        } else {
+            eprintln!(
+                "maintenance: reactor did not stop within {} ms; detaching",
+                timeout.as_millis()
+            );
+            drop(self.join.take());
         }
     }
 }
 
 pub fn final_persist(settings: &Settings, store: &dyn ObjectStore, clock: &dyn Clock, ctx: &Ctx) {
-    if settings.backup().enabled()
-        && let Ok(engine) = BackupEngine::new(settings, store, clock)
-    {
-        let outcome = engine.tick(ctx);
-        log_outcome("final database dump", &outcome);
+    let cancel = ctx.cancel_token();
+    let total = ctx.remaining();
+    let backup_budget = total.map(|remaining| remaining.saturating_sub(remaining / 3));
+    let backup_ctx = match backup_budget {
+        Some(budget) => Ctx::at(Instant::now() + budget, cancel.clone()),
+        None => ctx.clone(),
+    };
+    if settings.backup().enabled() {
+        match BackupEngine::new(settings, store, clock) {
+            Ok(engine) => {
+                let outcome = engine.tick(&backup_ctx);
+                log_backup_outcome("final database dump", &outcome);
+            }
+            Err(error) => eprintln!("maintenance: final database dump unavailable: {error}"),
+        }
     }
-    if settings.s3().is_some()
-        && let Ok(engine) = SyncEngine::new(settings, store, clock)
-    {
-        let outcome = engine.push(ctx);
-        log_outcome("final state push", &outcome);
+    if settings.s3().is_some() {
+        let push_ctx = match total {
+            Some(_) => match ctx.remaining() {
+                Some(budget) => Ctx::at(Instant::now() + budget, cancel),
+                None => Ctx::unbounded(cancel),
+            },
+            None => ctx.clone(),
+        };
+        match SyncEngine::new(settings, store, clock) {
+            Ok(engine) => {
+                let outcome = engine.push(&push_ctx);
+                log_sync_outcome("final state push", &outcome);
+            }
+            Err(error) => eprintln!("maintenance: final state push unavailable: {error}"),
+        }
     }
 }
 
@@ -127,6 +200,9 @@ fn reactor_loop(
         if let Some(index) = tasks.iter().position(|task| task.next <= now) {
             let task = tasks.remove(index);
             run_task(settings, store.as_ref(), clock.as_ref(), &cancel, task.kind);
+            if cancel.is_cancelled() {
+                break;
+            }
             if let Some(interval) = task.interval {
                 tasks.push(Task {
                     kind: task.kind,
@@ -169,44 +245,75 @@ fn run_task(
 ) {
     let ctx = Ctx::unbounded(cancel.clone());
     match kind {
-        TaskKind::BulkRestore => {
-            let Ok(engine) = SyncEngine::new(settings, store, clock) else {
-                return;
-            };
-            let outcome = engine.restore(RestoreScope::Bulk, &ctx);
-            log_outcome("state bulk restore", &outcome);
-        }
-        TaskKind::Sync => {
-            let Ok(engine) = SyncEngine::new(settings, store, clock) else {
-                return;
-            };
-            let outcome = engine.push(&ctx);
-            log_outcome("state sync push", &outcome);
-        }
-        TaskKind::Backup => {
-            let Ok(engine) = BackupEngine::new(settings, store, clock) else {
-                return;
-            };
-            let outcome = engine.tick(&ctx);
-            log_outcome("database backup", &outcome);
-        }
+        TaskKind::BulkRestore => match SyncEngine::new(settings, store, clock) {
+            Ok(engine) => {
+                let outcome = engine.restore(RestoreScope::Bulk, &ctx);
+                log_sync_outcome("state bulk restore", &outcome);
+            }
+            Err(error) => eprintln!("maintenance: state bulk restore unavailable: {error}"),
+        },
+        TaskKind::Sync => match SyncEngine::new(settings, store, clock) {
+            Ok(engine) => {
+                let outcome = engine.push(&ctx);
+                log_sync_outcome("state sync push", &outcome);
+            }
+            Err(error) => eprintln!("maintenance: state sync push unavailable: {error}"),
+        },
+        TaskKind::Backup => match BackupEngine::new(settings, store, clock) {
+            Ok(engine) => {
+                let outcome = engine.tick(&ctx);
+                log_backup_outcome("database backup", &outcome);
+            }
+            Err(error) => eprintln!("maintenance: database backup unavailable: {error}"),
+        },
     }
 }
 
-fn log_outcome<T: std::fmt::Debug>(task: &str, outcome: &T) {
-    match format!("{outcome:?}") {
-        text if text == "Aborted" => eprintln!("maintenance: {task} aborted"),
-        text if text == "NoChanges" || text == "EmptyDatabase" => {}
-        text if text.starts_with("Failed") || text.starts_with("Refused") => {
-            eprintln!("maintenance: {task} failed: {text}");
+pub fn log_sync_outcome(task: &str, outcome: &SyncOutcome) {
+    match outcome {
+        SyncOutcome::NoChanges => {}
+        SyncOutcome::Pushed {
+            uploaded,
+            manifest_updated,
+        } => eprintln!(
+            "maintenance: {task}: pushed {uploaded} objects (manifest_updated={manifest_updated})"
+        ),
+        SyncOutcome::Restored { pulled, incomplete } => {
+            eprintln!("maintenance: {task}: restored {pulled} files ({incomplete} incomplete)")
         }
-        text if text.starts_with("Restored")
-            || text.starts_with("Pushed")
-            || text.starts_with("Persisted")
-            || text.starts_with("Unchanged") =>
-        {
-            eprintln!("maintenance: {task}: {text}");
+        SyncOutcome::Refused(msg) => eprintln!("maintenance: {task} refused: {msg}"),
+        SyncOutcome::Aborted => eprintln!("maintenance: {task} aborted"),
+        SyncOutcome::Failed(msg) => eprintln!("maintenance: {task} failed: {msg}"),
+    }
+}
+
+pub fn log_backup_outcome(task: &str, outcome: &BackupOutcome) {
+    match outcome {
+        BackupOutcome::EmptyDatabase => {
+            eprintln!("maintenance: {task}: database is empty; nothing to dump")
         }
-        _ => eprintln!("maintenance: {task}: {outcome:?}"),
+        BackupOutcome::Unchanged { generation } => {
+            eprintln!("maintenance: {task}: unchanged (generation {generation})")
+        }
+        BackupOutcome::Persisted { generation } => {
+            eprintln!("maintenance: {task}: persisted generation {generation}")
+        }
+        BackupOutcome::Refused(msg) => eprintln!("maintenance: {task} refused: {msg}"),
+        BackupOutcome::Aborted => eprintln!("maintenance: {task} aborted"),
+        BackupOutcome::Failed(msg) => eprintln!("maintenance: {task} failed: {msg}"),
+    }
+}
+
+pub fn log_restore_outcome(task: &str, outcome: &RestoreOutcome) {
+    match outcome {
+        RestoreOutcome::NotNeeded => {}
+        RestoreOutcome::NoBackups => eprintln!("maintenance: {task}: no backups found"),
+        RestoreOutcome::Restored { generation } => {
+            eprintln!("maintenance: {task}: restored generation {generation}")
+        }
+        RestoreOutcome::Exhausted => eprintln!("maintenance: {task}: no usable backup candidate"),
+        RestoreOutcome::Refused(msg) => eprintln!("maintenance: {task} refused: {msg}"),
+        RestoreOutcome::Aborted => eprintln!("maintenance: {task} aborted"),
+        RestoreOutcome::Failed(msg) => eprintln!("maintenance: {task} failed: {msg}"),
     }
 }

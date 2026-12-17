@@ -89,74 +89,15 @@ pub(crate) fn parse_endpoint(
         errors.push(ConfigError::new(key, "required when S3 is configured"));
         return None;
     }
-    let (scheme, rest) = if let Some(rest) = raw.strip_prefix("https://") {
-        ("https", rest)
-    } else if let Some(rest) = raw.strip_prefix("http://") {
-        ("http", rest)
-    } else {
-        errors.push(ConfigError::new(key, "expected an http(s) endpoint origin"));
-        return None;
+    let parsed = match super::endpoint::parse_endpoint(raw) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            errors.push(ConfigError::new(key, message));
+            return None;
+        }
     };
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
-        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        errors.push(ConfigError::new(
-            key,
-            "expected an endpoint origin without credentials or path",
-        ));
-        return None;
-    }
-    let host = if let Some(inner) = rest.strip_prefix('[') {
-        let Some((host, after)) = inner.split_once(']') else {
-            errors.push(ConfigError::new(key, "invalid bracketed host"));
-            return None;
-        };
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            errors.push(ConfigError::new(key, "invalid host"));
-            return None;
-        }
-        if !after.is_empty() {
-            let Some(port) = after.strip_prefix(':') else {
-                errors.push(ConfigError::new(key, "invalid authority"));
-                return None;
-            };
-            if !valid_port(port) {
-                errors.push(ConfigError::new(key, "invalid port"));
-                return None;
-            }
-        }
-        host
-    } else {
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (rest, None),
-        };
-        if let Some(port) = port
-            && !valid_port(port)
-        {
-            errors.push(ConfigError::new(key, "invalid port"));
-            return None;
-        }
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        {
-            errors.push(ConfigError::new(key, "invalid host"));
-            return None;
-        }
-        host
-    };
-    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
-    if scheme == "http" && !allow_http && !loopback {
+    let loopback = parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "::1";
+    if parsed.scheme == "http" && !allow_http && !loopback {
         errors.push(ConfigError::new(
             key,
             "plain HTTP requires VH_S3_ALLOW_HTTP=true",
@@ -164,10 +105,6 @@ pub(crate) fn parse_endpoint(
         return None;
     }
     Some(raw.to_owned())
-}
-
-pub(crate) fn valid_port(port: &str) -> bool {
-    matches!(port.parse::<u16>(), Ok(1..=u16::MAX))
 }
 
 pub(crate) fn parse_bucket(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> Option<String> {

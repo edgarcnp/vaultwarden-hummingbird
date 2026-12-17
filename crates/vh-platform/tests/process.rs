@@ -280,3 +280,18 @@ fn write_allowlist_allows_creation_only_in_writable_roots() {
     assert!(!denied.join("out").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn signaling_an_exited_child_is_a_noop() {
+    let host = SystemProcessHost;
+    let child = host
+        .spawn(&spec("/bin/sh", &["-c", "exit 0"]))
+        .expect("spawn");
+    assert!(matches!(
+        child.wait(Duration::from_secs(5)),
+        WaitOutcome::Exited(status) if status.success()
+    ));
+    child
+        .signal(Signal::Term)
+        .expect("signal after exit must not error or target a reused pid");
+}

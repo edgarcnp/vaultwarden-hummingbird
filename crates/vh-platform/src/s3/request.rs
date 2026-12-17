@@ -6,65 +6,22 @@ use vh_domain::ports::StoreError;
 use super::S3Store;
 use super::sigv4::{self, AuthInput, authorization, encode_key, encode_query};
 
-#[derive(Clone, Debug)]
-pub(super) struct Endpoint {
-    pub(super) scheme: String,
-    pub(super) host: String,
-    pub(super) port: Option<u16>,
-}
-
 pub(super) struct Signed {
     pub(super) url: String,
     pub(super) amz_date: String,
     pub(super) auth: String,
 }
 
-pub(super) fn parse_endpoint(endpoint: &str) -> Result<Endpoint, String> {
-    let (scheme, authority) = endpoint
-        .split_once("://")
-        .ok_or_else(|| "S3 endpoint missing scheme".to_string())?;
-    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
-        let (inner, rest) = after
-            .split_once(']')
-            .ok_or_else(|| "invalid bracketed IPv6 host".to_string())?;
-        let port = if rest.is_empty() {
-            None
-        } else {
-            let p = rest
-                .strip_prefix(':')
-                .ok_or_else(|| "invalid endpoint port".to_string())?;
-            Some(
-                p.parse::<u16>()
-                    .map_err(|_| "invalid endpoint port".to_string())?,
-            )
-        };
-        (format!("[{inner}]"), port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            (authority.to_owned(), None)
-        } else {
-            Some(
-                p.parse::<u16>()
-                    .map_err(|_| "invalid endpoint port".to_string())?,
-            )
-            .map(|port| (h.to_owned(), Some(port)))
-            .unwrap_or((authority.to_owned(), None))
-        }
-    } else {
-        (authority.to_owned(), None)
-    };
-    Ok(Endpoint {
-        scheme: scheme.to_owned(),
-        host,
-        port,
-    })
-}
-
 impl S3Store {
     fn host_header(&self, host: &str) -> String {
+        let base = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
         match self.endpoint.port {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_owned(),
+            Some(port) => format!("{base}:{port}"),
+            None => base,
         }
     }
 

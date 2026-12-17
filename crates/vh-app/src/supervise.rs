@@ -13,14 +13,15 @@ use vh_domain::time::Clock;
 use vh_platform::sqlite;
 
 use crate::backup_engine::{BackupEngine, RestoreOutcome};
+
 use crate::gate;
-use crate::maintenance::{Reactor, final_persist};
+use crate::maintenance::{Reactor, final_persist, log_restore_outcome, log_sync_outcome};
 pub use crate::services::Programs;
 use crate::services::{self};
 pub use crate::supervise_support::Timeouts;
 use crate::supervise_support::{
-    StagedKey, TempFile, log, log_outcome, prepare_layout, run_bounded, run_bounded_capture,
-    stage_authkey, stage_path, status_code, wait_socket,
+    StagedKey, log, prepare_layout, run_bounded, stage_authkey, start_watcher_or_kill, status_code,
+    wait_socket,
 };
 use crate::sync_engine::{RestoreScope, SyncEngine, SyncOutcome};
 
@@ -101,42 +102,47 @@ impl Supervisor {
             Ok(running) => running,
             Err(code) => return code,
         };
-        let mut reactor = self.start_reactor();
-        loop {
-            match self.events_rx.recv() {
-                Ok(Event::Stop) => {
-                    return self.shutdown(&running, reactor.take(), 0, false);
-                }
-                Ok(Event::ChildExited {
-                    role: Role::Tailscaled,
-                    ..
-                }) => {
-                    log("tailscaled exited; tearing down the vault");
-                    return self.shutdown(&running, reactor.take(), 1, false);
-                }
-                Ok(Event::ChildExited {
-                    role: Role::Vault,
-                    status,
-                }) => {
-                    let code = status_code(&status);
-                    log(&format!("vaultwarden exited with code {code}"));
-                    return self.shutdown(&running, reactor.take(), code, false);
-                }
-                Err(_) => return self.shutdown(&running, reactor.take(), 1, false),
+        let mut reactor = match self.start_reactor() {
+            Ok(reactor) => reactor,
+            Err(error) => {
+                log(&format!("cannot start maintenance reactor: {error}"));
+                return self.shutdown(&running, None, 1, false);
             }
+        };
+        match self.events_rx.recv() {
+            Ok(Event::Stop) => self.shutdown(&running, reactor.take(), 0, false),
+            Ok(Event::ChildExited {
+                role: Role::Tailscaled,
+                ..
+            }) => {
+                log("tailscaled exited; tearing down the vault");
+                self.shutdown(&running, reactor.take(), 1, false)
+            }
+            Ok(Event::ChildExited {
+                role: Role::Vault,
+                status,
+            }) => {
+                let code = status_code(&status);
+                log(&format!("vaultwarden exited with code {code}"));
+                self.shutdown(&running, reactor.take(), code, false)
+            }
+            Err(_) => self.shutdown(&running, reactor.take(), 1, false),
         }
     }
 
-    fn start_reactor(&self) -> Option<Reactor> {
-        let store = self.deps.store.as_ref()?;
+    fn start_reactor(&self) -> Result<Option<Reactor>, String> {
+        let Some(store) = self.deps.store.as_ref() else {
+            return Ok(None);
+        };
         if self.settings.s3().is_none() && !self.settings.backup().enabled() {
-            return None;
+            return Ok(None);
         }
-        Some(Reactor::spawn(
+        Reactor::spawn(
             &self.settings,
             Arc::clone(store),
             Arc::clone(&self.deps.clock),
-        ))
+        )
+        .map(Some)
     }
 
     fn boot(&mut self) -> Result<Running, i32> {
@@ -178,13 +184,18 @@ impl Supervisor {
             &self.settings.layout().node_socket(),
             self.deps.timeouts.daemon_wait,
             &self.stop_cancel,
+            &tailscaled.exited,
         ) {
             let code = if self.stop_cancel.is_cancelled() {
                 0
             } else {
                 1
             };
-            log("tailscaled socket never appeared");
+            if tailscaled.exited.load(Ordering::SeqCst) {
+                log("tailscaled exited before its socket appeared");
+            } else {
+                log("tailscaled socket never appeared");
+            }
             return Err(self.abort_boot(&tailscaled, code));
         }
 
@@ -222,14 +233,20 @@ impl Supervisor {
         {
             let ctx = Ctx::unbounded(self.stop_cancel.clone());
             let outcome = engine.push(&ctx);
-            log_outcome("post-up state push", &outcome);
+            log_sync_outcome("post-up state push", &outcome);
             if matches!(outcome, SyncOutcome::Aborted) && self.stop_cancel.is_cancelled() {
                 return Err(self.abort_boot(&tailscaled, 0));
             }
         }
 
         if self.settings.tailscale().serve()
-            && let Err(code) = self.serve(&tailscaled)
+            && let Err(code) = crate::serve::serve(
+                &self.settings,
+                self.deps.host.as_ref(),
+                &self.deps.programs,
+                &self.deps.timeouts,
+                &self.stop_cancel,
+            )
         {
             return Err(self.abort_boot(&tailscaled, code));
         }
@@ -276,7 +293,7 @@ impl Supervisor {
                     1
                 })?;
             let outcome = engine.restore(&ctx);
-            log_outcome("database restore", &outcome);
+            log_restore_outcome("database restore", &outcome);
             match outcome {
                 RestoreOutcome::Restored { .. }
                 | RestoreOutcome::NotNeeded
@@ -294,81 +311,41 @@ impl Supervisor {
         let Some(store) = self.deps.store.as_ref() else {
             return Ok(());
         };
-        let Ok(engine) = SyncEngine::new(&self.settings, store.as_ref(), self.deps.clock.as_ref())
-        else {
-            return Ok(());
+        let engine = match SyncEngine::new(&self.settings, store.as_ref(), self.deps.clock.as_ref())
+        {
+            Ok(engine) => engine,
+            Err(error) => {
+                log(&format!("critical state restore unavailable: {error}"));
+                return Err(1);
+            }
         };
         let ctx = Ctx::unbounded(self.stop_cancel.clone());
         let outcome = engine.restore(RestoreScope::Critical, &ctx);
-        if !matches!(
-            outcome,
+        match &outcome {
             SyncOutcome::Restored {
                 pulled: 0,
-                incomplete: 0
+                incomplete: 0,
+            } => {}
+            SyncOutcome::Refused(msg) if msg == "remote manifest is missing" => {
+                log("critical state restore: no remote manifest; starting fresh");
             }
-        ) {
-            log_outcome("critical state restore", &outcome);
+            SyncOutcome::Restored { incomplete: 0, .. } => {
+                log_sync_outcome("critical state restore", &outcome)
+            }
+            SyncOutcome::Aborted if self.stop_cancel.is_cancelled() => {
+                log_sync_outcome("critical state restore", &outcome);
+                return Err(0);
+            }
+            _ => {
+                log_sync_outcome("critical state restore", &outcome);
+                log(
+                    "refusing to start Vaultwarden after a failed or incomplete critical state restore",
+                );
+                return Err(1);
+            }
         }
-        if matches!(outcome, SyncOutcome::Aborted) && self.stop_cancel.is_cancelled() {
+        if self.stop_cancel.is_cancelled() {
             return Err(0);
-        }
-        Ok(())
-    }
-
-    fn serve(&mut self, tailscaled: &ManagedChild) -> Result<(), i32> {
-        let cancel = self.stop_cancel.clone();
-        let deadline = Instant::now() + self.deps.timeouts.serve;
-        if let Some(clear) =
-            services::tailscale_serve_clear_spec(&self.settings, &self.deps.programs)
-        {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if !left.is_zero() {
-                let _ = run_bounded(self.deps.host.as_ref(), &clear, left, &cancel);
-            }
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        let serve_spec = services::tailscale_serve_spec(&self.settings, &self.deps.programs);
-        if left.is_zero() || !run_bounded(self.deps.host.as_ref(), &serve_spec, left, &cancel) {
-            log("tailscale serve failed");
-            return Err(if cancel.is_cancelled() { 0 } else { 1 });
-        }
-        let target = format!("http://127.0.0.1:{}", self.settings.vault_port());
-        let mut verified = false;
-        for _ in 0..3 {
-            if cancel.is_cancelled() || Instant::now() >= deadline {
-                break;
-            }
-            let Ok(out_path) = stage_path(self.settings.layout(), "serve-status") else {
-                break;
-            };
-            let temp = TempFile::new(out_path.clone());
-            let spec = services::tailscale_serve_status_spec(
-                &self.settings,
-                &self.deps.programs,
-                out_path,
-            );
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            if let Some(status) = run_bounded_capture(self.deps.host.as_ref(), &spec, left, &cancel)
-                && status.contains(&target)
-            {
-                verified = true;
-                drop(temp);
-                break;
-            }
-            drop(temp);
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            std::thread::sleep(self.deps.timeouts.serve_retry_delay.min(left));
-        }
-        if !verified {
-            log("tailscale serve status did not show the vault target");
-            let _ = tailscaled;
-            return Err(if cancel.is_cancelled() { 0 } else { 1 });
         }
         Ok(())
     }
@@ -384,22 +361,25 @@ impl Supervisor {
         let watcher_child = Arc::clone(&child);
         let watcher_exited = Arc::clone(&exited);
         let tx = self.events_tx.clone();
-        std::thread::Builder::new()
-            .name(format!("vh-watch-{name}"))
-            .spawn(move || {
-                let outcome = loop {
-                    match watcher_child.wait(Duration::from_secs(3600)) {
-                        WaitOutcome::TimedOut => continue,
-                        other => break other,
-                    }
-                };
-                watcher_exited.store(true, Ordering::SeqCst);
-                let _ = tx.send(Event::ChildExited {
-                    role,
-                    status: outcome,
-                });
-            })
-            .map_err(|e| format!("cannot start watcher: {e}"))?;
+        start_watcher_or_kill(&child, move || {
+            std::thread::Builder::new()
+                .name(format!("vh-watch-{name}"))
+                .spawn(move || {
+                    let outcome = loop {
+                        match watcher_child.wait(Duration::from_secs(3600)) {
+                            WaitOutcome::TimedOut => continue,
+                            other => break other,
+                        }
+                    };
+                    watcher_exited.store(true, Ordering::SeqCst);
+                    let _ = tx.send(Event::ChildExited {
+                        role,
+                        status: outcome,
+                    });
+                })
+                .map(|_| ())
+                .map_err(|e| format!("cannot start watcher: {e}"))
+        })?;
         Ok(ManagedChild { child, exited })
     }
 
@@ -427,14 +407,14 @@ impl Supervisor {
         exit_code: i32,
         mut forced: bool,
     ) -> i32 {
-        if let Some(reactor) = reactor {
-            reactor.stop();
-        }
         let children = [&running.tailscaled, &running.vault];
         for child in children {
             if !child.exited.load(Ordering::SeqCst) {
                 let _ = child.child.signal(Signal::Term);
             }
+        }
+        if let Some(reactor) = reactor {
+            reactor.stop_bounded(Duration::from_secs(2));
         }
         let term = self.deps.timeouts.term_grace;
         let exited = self.wait_exited(&children, term, &mut forced);

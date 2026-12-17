@@ -23,6 +23,7 @@ const ACCESS_READ_FILE: u64 = 1 << 2;
 const ACCESS_READ_DIR: u64 = 1 << 3;
 const ACCESS_REFER: u64 = 1 << 13;
 const ACCESS_TRUNCATE: u64 = 1 << 14;
+const ACCESS_IOCTL_DEV: u64 = 1 << 15;
 const ACCESS_RESOLVE_UNIX: u64 = 1 << 16;
 
 const BASE_ACCESS_FS: u64 = (1 << 13) - 1;
@@ -56,14 +57,20 @@ impl Masks {
         if abi >= 3 {
             handled |= ACCESS_TRUNCATE;
         }
+        if abi >= 5 {
+            handled |= ACCESS_IOCTL_DEV;
+        }
         if abi >= 9 {
             handled |= ACCESS_RESOLVE_UNIX;
         }
         let dir_read =
             ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_READ_DIR | (handled & ACCESS_RESOLVE_UNIX);
         let file_read = ACCESS_EXECUTE | ACCESS_READ_FILE;
-        let file_write =
-            ACCESS_EXECUTE | ACCESS_READ_FILE | ACCESS_WRITE_FILE | (handled & ACCESS_TRUNCATE);
+        let file_write = ACCESS_EXECUTE
+            | ACCESS_READ_FILE
+            | ACCESS_WRITE_FILE
+            | (handled & ACCESS_TRUNCATE)
+            | (handled & ACCESS_IOCTL_DEV);
         Self {
             handled,
             dir_read,
@@ -256,4 +263,19 @@ unsafe fn add_proc_self_rule(ruleset_fd: RawFd, allowed_access: u64) -> io::Resu
         ACCESS_EXECUTE | ACCESS_READ_FILE
     };
     add_rule(ruleset_fd, path_fd.as_raw_fd(), access)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_device_is_handled_only_when_the_abi_supports_it() {
+        assert_eq!(Masks::for_abi(4).handled & ACCESS_IOCTL_DEV, 0);
+        let masks = Masks::for_abi(5);
+        assert_ne!(masks.handled & ACCESS_IOCTL_DEV, 0);
+        assert_ne!(masks.file_write & ACCESS_IOCTL_DEV, 0);
+        assert_eq!(masks.dir_read & ACCESS_IOCTL_DEV, 0);
+        assert_eq!(masks.file_read & ACCESS_IOCTL_DEV, 0);
+    }
 }

@@ -93,6 +93,8 @@ fn manifest_round_trips_in_sorted_order_and_rejects_malformed() {
         ),
         format!("vh-sync-v1\n{} 1 node/state extra\n", h('a')),
         format!("vh-sync-v1\n\n{} 1 node/state\n", h('a')),
+        format!("vh-sync-v1\n{} 1 node/state", h('a')),
+        format!("vh-sync-v1\r\n{} 1 node/state\r\n", h('a')),
     ] {
         assert!(
             SyncManifest::decode(&bad, 4096).is_err(),
@@ -126,6 +128,10 @@ fn tombstones_round_trip_and_require_deletable_allowlisted_paths() {
         "vh-tomb-v2\n".to_string(),
         format!("vh-tomb-v1\n100 {} 5 node/state\n", h('a')),
         format!("vh-tomb-v1\n100 {} 5 vault/config.json\n", h('a')),
+        format!("vh-tomb-v1\n100 {} 5 vault/attachments\n", h('a')),
+        format!("vh-tomb-v1\n100 {} 5 vault/sends\n", h('a')),
+        format!("vh-tomb-v1\n100 {} 5 vault/attachments/a", h('a')),
+        format!("vh-tomb-v1\r\n100 {} 5 vault/attachments/a\r\n", h('a')),
         format!("vh-tomb-v1\nnope {} 5 vault/attachments/a\n", h('a')),
         format!(
             "vh-tomb-v1\n100 {} 5 vault/attachments/a\n100 {} 5 vault/attachments/a\n",
@@ -162,6 +168,9 @@ fn path_set_codec_round_trips_and_is_strict() {
         "vh-incomplete-v1\n\nvault/config.json\n".to_string(),
         "vh-incomplete-v1\n../escape\n".to_string(),
         "vh-incomplete-v1\nvault/config.json\nvault/config.json\n".to_string(),
+        "vh-incomplete-v1\nvault/secret.txt\n".to_string(),
+        "vh-incomplete-v1\nvault/config.json".to_string(),
+        "vh-incomplete-v1\r\nvault/config.json\r\n".to_string(),
     ] {
         assert!(
             PathSet::decode(&bad, "vh-incomplete-v1", 1024).is_err(),
@@ -426,4 +435,62 @@ fn empty_state_does_not_create_a_manifest() {
     assert!(plan.uploads.is_empty());
     assert!(!plan.manifest_changed);
     assert!(plan.manifest.is_empty());
+}
+
+#[test]
+fn plan_push_refuses_inputs_with_unsafe_or_non_allowlisted_paths() {
+    let mut input = empty_input();
+    input.local.insert(rel("vault/secret.txt"), lf('a', 1));
+    assert_eq!(
+        plan_push(&input).unwrap_err(),
+        PushRefusal::InvalidPath(rel("vault/secret.txt"))
+    );
+
+    let mut input = empty_input();
+    input.remote_manifest = Some(m(&[("vault/db.sqlite3", h('a'), 1)]));
+    assert_eq!(
+        plan_push(&input).unwrap_err(),
+        PushRefusal::InvalidPath(rel("vault/db.sqlite3"))
+    );
+
+    let mut input = empty_input();
+    let mut tombstones = Tombstones::default();
+    tombstones.insert(
+        rel("node/state"),
+        Tombstone {
+            hash: h('a'),
+            size: 1,
+            deleted_at: Timestamp::from_unix(100),
+        },
+    );
+    input.remote_tombstones = tombstones;
+    assert_eq!(
+        plan_push(&input).unwrap_err(),
+        PushRefusal::InvalidPath(rel("node/state"))
+    );
+
+    for bad in ["vault/attachments", "node/state"] {
+        let mut input = empty_input();
+        input.missing.insert(rel(bad), Timestamp::from_unix(100));
+        assert_eq!(
+            plan_push(&input).unwrap_err(),
+            PushRefusal::InvalidPath(rel(bad))
+        );
+        let mut input = empty_input();
+        input.incomplete.insert(rel(bad));
+        if bad == "vault/attachments" {
+            assert_eq!(
+                plan_push(&input).unwrap_err(),
+                PushRefusal::InvalidPath(rel(bad))
+            );
+        }
+        let mut input = empty_input();
+        input.repair.insert(rel(bad));
+        if bad == "vault/attachments" {
+            assert_eq!(
+                plan_push(&input).unwrap_err(),
+                PushRefusal::InvalidPath(rel(bad))
+            );
+        }
+    }
 }

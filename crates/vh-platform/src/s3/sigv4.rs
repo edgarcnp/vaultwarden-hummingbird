@@ -15,19 +15,10 @@ pub struct AuthInput<'a> {
     pub amz_date: &'a str,
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
-    hex_encode(&hasher.finalize())
+    crate::hash::hex_encode(&hasher.finalize())
 }
 
 pub fn amz_dates(ts: Timestamp) -> (String, String) {
@@ -111,7 +102,7 @@ pub fn authorization(input: &AuthInput<'_>) -> String {
     let k_region = hmac_sha256(&k_date, input.region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let signature = crate::hash::hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
         input.access_key, scope, SIGNED_HEADERS, signature

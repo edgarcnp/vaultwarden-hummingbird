@@ -265,9 +265,7 @@ fn append_components(out: &mut String, path: &Path) -> bool {
 
 /// Durability class of an allowlisted path; None for foreign paths.
 pub fn durable_class(layout: &Layout, rel: &RelativePath) -> Option<DurableClass> {
-    if local_path(layout, rel).is_none() {
-        return None;
-    }
+    local_path(layout, rel)?;
     let parts: Vec<&str> = rel.components().collect();
     match parts.as_slice() {
         ["vault", "attachments", ..] | ["vault", "sends", ..] => Some(DurableClass::Bulk),
@@ -279,10 +277,10 @@ pub fn durable_class(layout: &Layout, rel: &RelativePath) -> Option<DurableClass
 /// Identity, certificates, signing keys, and vault config are never deletable.
 pub fn is_deletable_relative(rel: &RelativePath) -> bool {
     let parts: Vec<&str> = rel.components().collect();
-    matches!(
-        parts.as_slice(),
-        ["vault", "attachments", ..] | ["vault", "sends", ..]
-    )
+    match parts.as_slice() {
+        ["vault", "attachments", rest @ ..] | ["vault", "sends", rest @ ..] => !rest.is_empty(),
+        _ => false,
+    }
 }
 
 pub fn is_deletable(layout: &Layout, rel: &RelativePath) -> bool {

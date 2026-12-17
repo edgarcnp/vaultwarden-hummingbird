@@ -59,18 +59,24 @@ impl Ctx {
         }
     }
 
-    /// A context bounded by a duration from now.
+    /// A context bounded by a duration from now. A duration that overflows
+    /// the platform instant stays unbounded rather than panicking.
     pub fn timeout(duration: Duration, cancel: Cancel) -> Self {
-        Self::at(Instant::now() + duration, cancel)
+        match Instant::now().checked_add(duration) {
+            Some(deadline) => Self::at(deadline, cancel),
+            None => Self::unbounded(cancel),
+        }
     }
 
     /// A context with the smaller of this deadline and the new duration.
     pub fn with_timeout(&self, duration: Duration) -> Self {
-        let candidate = Instant::now() + duration;
-        let deadline = Some(match self.deadline {
-            Some(existing) => existing.min(candidate),
-            None => candidate,
-        });
+        let candidate = Instant::now().checked_add(duration);
+        let deadline = match (self.deadline, candidate) {
+            (Some(existing), Some(candidate)) => Some(existing.min(candidate)),
+            (Some(existing), None) => Some(existing),
+            (None, Some(candidate)) => Some(candidate),
+            (None, None) => None,
+        };
         Self {
             deadline,
             cancel: self.cancel.clone(),

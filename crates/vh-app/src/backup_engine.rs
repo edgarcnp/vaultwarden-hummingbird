@@ -15,7 +15,9 @@ use vh_platform::fs;
 use vh_platform::hash::{sha256_bytes, sha256_file};
 use vh_platform::sqlite::{self, ImportError};
 
-use crate::backup_sidecars::BackupSidecars;
+use crate::backup_sidecars::{
+    BackupSidecars, clear_restore_intent, load_restore_intent, save_restore_intent,
+};
 
 const META_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BACKUP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -42,6 +44,7 @@ pub enum RestoreOutcome {
     Failed(String),
 }
 
+#[derive(Debug)]
 enum OpError {
     Aborted,
     Failed(String),
@@ -123,7 +126,13 @@ impl<'a> BackupEngine<'a> {
     fn next_id(&self) -> Result<BackupId, OpError> {
         let now = self.clock.now();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let material = format!("{}:{}:{}", now.as_unix(), std::process::id(), seq);
+        let material = format!(
+            "{}:{}:{}:{}",
+            now.as_unix(),
+            std::process::id(),
+            seq,
+            fs::unique_suffix()
+        );
         let digest = sha256_bytes(material.as_bytes())
             .map_err(|e| OpError::Failed(format!("cannot derive backup id: {e}")))?;
         let suffix: String = digest.as_str().chars().take(8).collect();
@@ -139,6 +148,13 @@ impl<'a> BackupEngine<'a> {
                 OpError::Failed(m)
             }
         })
+    }
+
+    fn save_sidecars_fresh(&self, sidecars: &BackupSidecars) -> Result<(), OpError> {
+        let ctx = Ctx::unbounded(vh_domain::ctx::Cancel::new());
+        sidecars
+            .save(&self.layout, self.s3, &ctx)
+            .map_err(OpError::Failed)
     }
 
     /// Adopt the bucket's newest backup generation as local lineage.
@@ -203,6 +219,33 @@ impl<'a> BackupEngine<'a> {
 
         let remote_manifest = self.read_manifest(ctx)?;
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3).map_err(OpError::Failed)?;
+        if let Some(intent) = load_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)? {
+            let accepted = remote_manifest
+                .as_ref()
+                .and_then(|m| m.latest())
+                .is_some_and(|entry| entry.generation >= intent.generation);
+            if accepted {
+                sidecars.lineage = Some(
+                    sidecars
+                        .lineage
+                        .map_or(intent.generation, |known| known.max(intent.generation)),
+                );
+                sidecars.last_hash = Some(intent.hash);
+                self.save_sidecars_fresh(&sidecars)?;
+            }
+            clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
+        }
+        if let Some(newest) = remote_manifest.as_ref().and_then(|m| m.latest())
+            && sidecars
+                .lineage
+                .is_none_or(|known| known < newest.generation)
+            && sidecars.last_hash.as_ref() == Some(&newest.hash)
+            && local_dump.hash == newest.hash
+            && local_dump.size == newest.size
+        {
+            sidecars.lineage = Some(newest.generation);
+            self.save_sidecars_fresh(&sidecars)?;
+        }
         let newest_remote_ok = match remote_manifest.as_ref().and_then(|m| m.latest()) {
             Some(entry) => match self.store.head(&self.object_key(&entry.id), ctx)? {
                 Some(meta) => meta.size == entry.size,
@@ -223,7 +266,12 @@ impl<'a> BackupEngine<'a> {
         };
         let outcome = match plan_tick(&input) {
             Ok(outcome) => outcome,
-            Err(err @ (TickError::LineageRefused { .. } | TickError::GenerationExhausted)) => {
+            Err(err @ TickError::LineageRefused { .. }) => {
+                return Ok(BackupOutcome::Refused(format!(
+                    "{err}; set VH_BACKUP_ADOPT=true for one boot to adopt the bucket's newest generation"
+                )));
+            }
+            Err(err @ TickError::GenerationExhausted) => {
                 return Ok(BackupOutcome::Refused(err.to_string()));
             }
         };
@@ -234,6 +282,12 @@ impl<'a> BackupEngine<'a> {
             }
             TickOutcome::Persist(plan) => plan,
         };
+        if ctx.check().is_err() {
+            return Err(OpError::Aborted);
+        }
+        sidecars.lineage = Some(plan.generation);
+        sidecars.last_hash = Some(plan.last_hash.clone());
+        self.save_sidecars(&sidecars, ctx)?;
         if ctx.check().is_err() {
             return Err(OpError::Aborted);
         }
@@ -260,9 +314,6 @@ impl<'a> BackupEngine<'a> {
                 .collect();
             self.store.delete_many(&keys, ctx)?;
         }
-        sidecars.lineage = Some(plan.generation);
-        sidecars.last_hash = Some(plan.last_hash);
-        self.save_sidecars(&sidecars, ctx)?;
         Ok(BackupOutcome::Persisted {
             generation: plan.generation,
         })
@@ -295,8 +346,9 @@ impl<'a> BackupEngine<'a> {
                 continuity,
             } => (entries, continuity),
         };
+        clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
         let data_root = self.layout.data_root();
-        fs::ensure_dir(data_root, 0o700)
+        fs::ensure_root_dir(data_root, 0o770)
             .map_err(|e| OpError::Failed(format!("cannot prepare data directory: {e}")))?;
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3).map_err(OpError::Failed)?;
 
@@ -314,12 +366,26 @@ impl<'a> BackupEngine<'a> {
             };
             let downloaded = self.store.get_to_file(&key, &stage_path, &expect, ctx);
             let verdict = match downloaded {
-                Ok(()) => match sqlite::import(&stage_path, &db_path, ctx) {
-                    Ok(()) => CandidateVerdict::Imported,
-                    Err(ImportError::Invalid) => CandidateVerdict::Invalid,
-                    Err(ImportError::Local) => CandidateVerdict::LocalFailure,
-                    Err(ImportError::Aborted) => CandidateVerdict::Aborted,
-                },
+                Ok(()) => {
+                    save_restore_intent(&self.layout, self.s3, continuity, &entry.hash).map_err(
+                        |e| OpError::Failed(format!("cannot record restore intent: {e}")),
+                    )?;
+                    match sqlite::import(&stage_path, &db_path, ctx) {
+                        Ok(()) => CandidateVerdict::Imported,
+                        Err(ImportError::Invalid) => {
+                            clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
+                            CandidateVerdict::Invalid
+                        }
+                        Err(ImportError::Local) => {
+                            clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
+                            CandidateVerdict::LocalFailure
+                        }
+                        Err(ImportError::Aborted) => {
+                            clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
+                            CandidateVerdict::Aborted
+                        }
+                    }
+                }
                 Err(StoreError::Invalid(_) | StoreError::Missing) => CandidateVerdict::Invalid,
                 Err(StoreError::Aborted) => CandidateVerdict::Aborted,
                 Err(_) => CandidateVerdict::LocalFailure,
@@ -328,7 +394,8 @@ impl<'a> BackupEngine<'a> {
                 AfterCandidate::Done => {
                     sidecars.lineage = Some(continuity);
                     sidecars.last_hash = Some(entry.hash.clone());
-                    self.save_sidecars(&sidecars, ctx)?;
+                    self.save_sidecars_fresh(&sidecars)?;
+                    clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
                     return Ok(RestoreOutcome::Restored {
                         generation: entry.generation,
                     });
@@ -345,3 +412,6 @@ impl<'a> BackupEngine<'a> {
         Ok(RestoreOutcome::Exhausted)
     }
 }
+
+#[cfg(test)]
+mod tests;

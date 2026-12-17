@@ -18,8 +18,8 @@ license = "AGPL-3.0-or-later"
 vh-domain = { path = "crates/vh-domain" }
 vh-platform = { path = "crates/vh-platform" }
 vh-app = { path = "crates/vh-app" }
-nix = { version = "0.32.0", default-features = false, features = ["signal", "user", "dir", "poll"] }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal", "fs"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

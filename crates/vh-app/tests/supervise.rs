@@ -127,6 +127,7 @@ struct FakeHost {
     sockets: Mutex<Vec<UnixListener>>,
     vault_spawned: (Mutex<bool>, Condvar),
     serve_status_ok: AtomicBool,
+    tailscaled_exit_early: AtomicBool,
     next_pid: AtomicUsize,
 }
 
@@ -139,6 +140,7 @@ impl FakeHost {
             sockets: Mutex::new(Vec::new()),
             vault_spawned: (Mutex::new(false), Condvar::new()),
             serve_status_ok: AtomicBool::new(true),
+            tailscaled_exit_early: AtomicBool::new(false),
             next_pid: AtomicUsize::new(1000),
         })
     }
@@ -198,15 +200,20 @@ impl FakeHost {
         let _ = spec;
         let state = match spec.program.as_str() {
             "tailscaled" => {
-                if let Some(pos) = spec.args.iter().position(|a| a == "--socket") {
-                    if let Some(socket) = spec.args.get(pos + 1) {
-                        let _ = std::fs::remove_file(socket);
-                        match UnixListener::bind(socket) {
-                            Ok(listener) => {
-                                self.sockets.lock().unwrap().push(listener);
-                            }
-                            Err(e) => panic!("fake tailscaled socket bind failed: {e}"),
+                if self.tailscaled_exit_early.load(Ordering::SeqCst) {
+                    let state = FakeState::exited(1);
+                    *self.tailscaled.lock().unwrap() = Some(Arc::clone(&state));
+                    return Box::new(FakeChild { pid, state });
+                }
+                if let Some(pos) = spec.args.iter().position(|a| a == "--socket")
+                    && let Some(socket) = spec.args.get(pos + 1)
+                {
+                    let _ = std::fs::remove_file(socket);
+                    match UnixListener::bind(socket) {
+                        Ok(listener) => {
+                            self.sockets.lock().unwrap().push(listener);
                         }
+                        Err(e) => panic!("fake tailscaled socket bind failed: {e}"),
                     }
                 }
                 let state = FakeState::running();
@@ -224,27 +231,25 @@ impl FakeHost {
             "tailscale" => {
                 let is_serve_status = spec.args.iter().any(|a| a == "status")
                     && spec.args.iter().any(|a| a == "serve");
-                if is_serve_status {
-                    if let Some(out) = &spec.stdout_path {
-                        let body = if self.serve_status_ok.load(Ordering::SeqCst) {
-                            let target = self
-                                .specs
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .filter(|s| s.program == "tailscale")
-                                .flat_map(|s| s.args.iter())
-                                .find(|a| a.starts_with("http://127.0.0.1:"))
-                                .cloned()
-                                .unwrap_or_else(|| "http://127.0.0.1:0".to_string());
-                            format!(
-                                "{{\"Web\":{{\"https://node.tailnet.ts.net:443\":{{\"Handlers\":[{{\"Proxy\":\"{target}\"}}]}}}}}}"
-                            )
-                        } else {
-                            "{\"Web\":{}}".to_string()
-                        };
-                        let _ = std::fs::write(out, body);
-                    }
+                if is_serve_status && let Some(out) = &spec.stdout_path {
+                    let body = if self.serve_status_ok.load(Ordering::SeqCst) {
+                        let target = self
+                            .specs
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| s.program == "tailscale")
+                            .flat_map(|s| s.args.iter())
+                            .find(|a| a.starts_with("http://127.0.0.1:"))
+                            .cloned()
+                            .unwrap_or_else(|| "http://127.0.0.1:0".to_string());
+                        format!(
+                            "{{\"Web\":{{\"https://node.tailnet.ts.net:443\":{{\"Handlers\":[{{\"Proxy\":\"{target}\"}}]}}}}}}"
+                        )
+                    } else {
+                        "{\"Web\":{}}".to_string()
+                    };
+                    let _ = std::fs::write(out, body);
                 }
                 FakeState::exited(0)
             }
@@ -481,5 +486,94 @@ fn final_persist_dumps_database_then_pushes_state() {
             .is_some(),
         "final state push must publish a manifest"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn critical_restore_failure_with_existing_manifest_refuses_boot() {
+    let root = scratch("critical-fail");
+    let l = Layout::new(root.join("data"), root.join("state"));
+    let gate = free_port();
+    let vault = free_port();
+    let mut pairs = base_pairs(gate, vault, false);
+    pairs.extend([
+        ("VH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+    ]);
+    let cfg = settings(&l, pairs);
+    let store = MemoryObjectStore::default();
+    let ctx = Ctx::unbounded(vh_domain::ctx::Cancel::new());
+    let hash = vh_platform::hash::sha256_bytes(b"cfg").unwrap();
+    let manifest = format!("vh-sync-v1\n{hash} 3 vault/config.json\n");
+    store
+        .put_bytes("team/manifest", manifest.as_bytes(), &ctx)
+        .unwrap();
+    let host = FakeHost::new();
+    let sup = Supervisor::new(
+        cfg,
+        deps(
+            Arc::clone(&host),
+            Some(Arc::new(store) as Arc<dyn ObjectStore>),
+        ),
+    )
+    .expect("supervisor");
+    let code = sup.run();
+    assert_eq!(
+        code, 1,
+        "existing manifest with missing critical object must abort boot"
+    );
+    assert!(
+        host.specs().is_empty(),
+        "no child may start after failed critical restore"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn early_tailscaled_exit_aborts_boot_before_full_socket_wait() {
+    let root = scratch("tsd-early");
+    let l = Layout::new(root.join("data"), root.join("state"));
+    let cfg = settings(&l, base_pairs(free_port(), free_port(), false));
+    let host = FakeHost::new();
+    host.tailscaled_exit_early.store(true, Ordering::SeqCst);
+    let sup = Supervisor::new(cfg, deps(Arc::clone(&host), None)).expect("supervisor");
+    let start = Instant::now();
+    let code = sup.run();
+    assert_eq!(code, 1);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "boot waited for the full socket timeout: {:?}",
+        start.elapsed()
+    );
+    assert!(host.specs_for("vaultwarden").is_empty());
+    assert!(
+        !host
+            .specs_for("tailscale")
+            .iter()
+            .any(|s| s.args.iter().any(|a| a == "up")),
+        "tailscale up must not run after early tailscaled exit"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn boot_sweeps_stale_staging_files() {
+    let root = scratch("stale-stage");
+    let l = Layout::new(root.join("data"), root.join("state"));
+    std::fs::create_dir_all(l.staging_dir()).unwrap();
+    let stale = l.staging_dir().join("restore-stale.sqlite3");
+    std::fs::write(&stale, b"partial").unwrap();
+    let cfg = settings(&l, base_pairs(free_port(), free_port(), false));
+    let host = FakeHost::new();
+    let sup = Supervisor::new(cfg, deps(Arc::clone(&host), None)).expect("supervisor");
+    let stop = sup.stop_handle();
+    let runner = std::thread::spawn(move || sup.run());
+    host.wait_vault_spawned(Duration::from_secs(5));
+    stop.stop();
+    assert_eq!(runner.join().unwrap(), 0);
+    assert!(!stale.exists(), "stale staging file survived boot");
     let _ = std::fs::remove_dir_all(&root);
 }

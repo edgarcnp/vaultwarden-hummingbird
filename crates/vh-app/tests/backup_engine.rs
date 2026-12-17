@@ -350,3 +350,165 @@ fn adopt_records_bucket_newest_generation_and_allows_future_ticks() {
     let _ = std::fs::remove_dir_all(&other_root);
     let _ = std::fs::remove_dir_all(&empty_root);
 }
+
+struct OrderStore {
+    inner: MemoryObjectStore,
+    sidecars_dir: PathBuf,
+    sidecar_before_manifest: std::sync::atomic::AtomicBool,
+}
+
+impl ObjectStore for OrderStore {
+    fn put_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        if key.ends_with("backup/manifest") {
+            let has_lineage = std::fs::read_dir(&self.sidecars_dir)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("backup-lineage-")
+                    })
+                })
+                .unwrap_or(false);
+            self.sidecar_before_manifest
+                .store(has_lineage, Ordering::SeqCst);
+        }
+        self.inner.put_bytes(key, bytes, ctx)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        sha256: &vh_domain::content::ContentHash,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_file(key, path, size, sha256, ctx)
+    }
+    fn get_bytes(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<Vec<u8>>, vh_domain::ports::StoreError> {
+        self.inner.get_bytes(key, max, ctx)
+    }
+    fn get_to_file(
+        &self,
+        key: &str,
+        dst: &Path,
+        expect: &vh_domain::ports::Expect,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.get_to_file(key, dst, expect, ctx)
+    }
+    fn head(
+        &self,
+        key: &str,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::ObjectMeta>, vh_domain::ports::StoreError> {
+        self.inner.head(key, ctx)
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        ctx: &Ctx,
+    ) -> Result<Vec<vh_domain::ports::ListedObject>, vh_domain::ports::StoreError> {
+        self.inner.list(prefix, ctx)
+    }
+    fn delete(&self, key: &str, ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete(key, ctx)
+    }
+    fn delete_many(&self, keys: &[String], ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete_many(keys, ctx)
+    }
+}
+
+#[test]
+fn lineage_sidecar_is_durable_before_remote_manifest_advances() {
+    let root = scratch("sidecar-order");
+    let l = layout(&root);
+    let settings = settings_for(&l, "3");
+    let store = OrderStore {
+        inner: MemoryObjectStore::default(),
+        sidecars_dir: l.sidecars_dir(),
+        sidecar_before_manifest: std::sync::atomic::AtomicBool::new(false),
+    };
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    make_db(&l.db_path(), 2);
+    let eng = BackupEngine::new(&settings, &store, &clock).expect("engine");
+    assert_eq!(eng.tick(&ctx()), BackupOutcome::Persisted { generation: 1 });
+    assert!(
+        store.sidecar_before_manifest.load(Ordering::SeqCst),
+        "lineage sidecar must be saved before the backup manifest is written"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_lineage_matching_newest_remote_dump_is_recovered() {
+    let root = scratch("lineage-recover");
+    let l = layout(&root);
+    let settings = settings_for(&l, "3");
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    make_db(&l.db_path(), 1);
+    let eng = engine(&settings, &store, &clock);
+    assert_eq!(eng.tick(&ctx()), BackupOutcome::Persisted { generation: 1 });
+    // Simulate a crash after the remote manifest advanced but before the local
+    // lineage sidecar was saved: keep last_hash but regress lineage to none.
+    let sides = l.sidecars_dir();
+    for entry in std::fs::read_dir(&sides).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("backup-lineage-") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let outcome = eng.tick(&ctx());
+    assert_eq!(
+        outcome,
+        BackupOutcome::Unchanged { generation: 1 },
+        "stale lineage should recover from matching last hash"
+    );
+    let lineage_files: Vec<_> = std::fs::read_dir(&sides)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("backup-lineage-")
+        })
+        .collect();
+    assert!(
+        !lineage_files.is_empty(),
+        "recovered lineage should be persisted"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn backup_ids_are_unique_for_same_second_ticks_and_restarts() {
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    let mut ids = Vec::new();
+    for name in ["unique-a", "unique-b"] {
+        let root = scratch(name);
+        let l = layout(&root);
+        let settings = settings_for(&l, "3");
+        let store = MemoryObjectStore::default();
+        make_db(&l.db_path(), 2);
+        let eng = engine(&settings, &store, &clock);
+        assert_eq!(eng.tick(&ctx()), BackupOutcome::Persisted { generation: 1 });
+        let m = manifest(&store, &ctx()).expect("manifest");
+        ids.push(m.latest().unwrap().id.clone());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "same-second restarts must not reuse backup ids"
+    );
+}

@@ -1,10 +1,16 @@
-//! Filesystem safety helpers: capped no-follow reads, exact modes, atomic writes.
+//! Filesystem safety helpers: capped no-follow reads, exact modes, atomic
+//! writes, and descriptor-anchored traversal/publication for untrusted trees.
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -31,10 +37,45 @@ impl fmt::Display for FsError {
 
 impl std::error::Error for FsError {}
 
+impl FsError {
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            FsError::Io(e) => e.raw_os_error(),
+            _ => None,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.raw_os_error() == Some(nix::libc::ENOENT)
+    }
+
+    pub fn is_symlink_loop(&self) -> bool {
+        self.raw_os_error() == Some(nix::libc::ELOOP)
+    }
+
+    pub fn is_already_exists(&self) -> bool {
+        self.raw_os_error() == Some(nix::libc::EEXIST)
+    }
+}
+
 impl From<std::io::Error> for FsError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
     }
+}
+
+/// Process-unique suffix safe for temporary names across rapid restarts.
+pub fn unique_suffix() -> String {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    let nonce = NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}-{nanos}", std::process::id())
+    });
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nonce}-{seq}")
 }
 
 /// Open a regular file without following a final symlink or blocking on a FIFO.
@@ -72,10 +113,9 @@ fn libc_flags() -> i32 {
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), FsError> {
     let parent = path.parent().ok_or(FsError::MissingParent)?;
     let name = path.file_name().ok_or(FsError::MissingFileName)?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
-    temp_name.push(format!(".tmp-{}-{seq}", std::process::id()));
+    temp_name.push(format!(".tmp-{}", unique_suffix()));
     let temp = parent.join(temp_name);
     let result = (|| -> Result<(), FsError> {
         let mut file = OpenOptions::new()
@@ -105,9 +145,272 @@ pub fn ensure_dir(path: &Path, mode: u32) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Return the parent directory path for callers that need to fsync it.
-pub fn parent_dir(path: &Path) -> Result<PathBuf, FsError> {
-    path.parent()
-        .map(Path::to_path_buf)
-        .ok_or(FsError::MissingParent)
+/// Create a root directory only when missing, preserving an existing mode.
+pub fn ensure_root_dir(path: &Path, create_mode: u32) -> Result<(), FsError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(create_mode))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(FsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "root path is not a directory",
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(create_mode))?;
+            Ok(())
+        }
+        Err(e) => Err(FsError::Io(e)),
+    }
+}
+
+/// Whether a directory entry is a regular file, directory, symlink, or other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// Metadata captured descriptor-relative without following a final symlink.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryStat {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+fn c_name(name: &str) -> Result<CString, FsError> {
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid single-path component",
+        )));
+    }
+    CString::new(name).map_err(|_| {
+        FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path component contains NUL",
+        ))
+    })
+}
+
+/// Open an existing directory without following a final symlink.
+pub fn open_dir_root(path: &Path, create_mode: u32) -> Result<OwnedFd, FsError> {
+    let mut created = false;
+    let fd = match open_dir_path(path) {
+        Ok(fd) => fd,
+        Err(FsError::Io(e)) if e.raw_os_error() == Some(nix::libc::ENOENT) && create_mode != 0 => {
+            match std::fs::create_dir(path) {
+                Ok(()) => created = true,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(FsError::Io(err)),
+            }
+            open_dir_path(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    if created {
+        let _ = set_fd_mode(fd.as_raw_fd(), create_mode);
+    }
+    Ok(fd)
+}
+
+fn open_dir_path(path: &Path) -> Result<OwnedFd, FsError> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ))
+    })?;
+    let flags =
+        nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC;
+    let raw = unsafe { nix::libc::open(c_path.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(FsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Open an existing child directory no-follow relative to a parent fd.
+pub fn open_dir_at(parent: RawFd, name: &str) -> Result<OwnedFd, FsError> {
+    let c = c_name(name)?;
+    let flags =
+        nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC;
+    let raw = unsafe { nix::libc::openat(parent, c.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(FsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Open or create a child directory without following symlinks; new
+/// directories get `mode`, existing directories keep their mode.
+pub fn ensure_dir_at(parent: RawFd, name: &str, mode: u32) -> Result<OwnedFd, FsError> {
+    let c = c_name(name)?;
+    let flags =
+        nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC;
+    let raw = unsafe { nix::libc::openat(parent, c.as_ptr(), flags) };
+    if raw >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(nix::libc::ENOENT) {
+        return Err(FsError::Io(err));
+    }
+    let rc = unsafe { nix::libc::mkdirat(parent, c.as_ptr(), mode as nix::libc::mode_t) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(nix::libc::EEXIST) {
+            return Err(FsError::Io(err));
+        }
+    }
+    let raw = unsafe { nix::libc::openat(parent, c.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(FsError::Io(std::io::Error::last_os_error()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if rc == 0 {
+        let _ = set_fd_mode(fd.as_raw_fd(), mode);
+    }
+    Ok(fd)
+}
+
+/// Resolve/create a directory tree beneath `root` without following symlinks.
+pub fn open_dir_beneath(
+    root: &Path,
+    components: &[&str],
+    create_mode: u32,
+) -> Result<OwnedFd, FsError> {
+    let mut current = open_dir_root(root, create_mode)?;
+    for component in components {
+        current = if create_mode != 0 {
+            ensure_dir_at(current.as_raw_fd(), component, create_mode)?
+        } else {
+            open_dir_at(current.as_raw_fd(), component)?
+        };
+    }
+    Ok(current)
+}
+
+/// A path under a pinned directory descriptor via /proc/self/fd.
+pub fn fd_child_path(dir: &OwnedFd, name: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name))
+}
+
+/// Stat a child entry without following a final symlink; None when absent.
+pub fn stat_at(parent: RawFd, name: &str) -> Result<Option<EntryStat>, FsError> {
+    let c = c_name(name)?;
+    let mut stat = std::mem::MaybeUninit::<nix::libc::stat>::uninit();
+    let rc = unsafe {
+        nix::libc::fstatat(
+            parent,
+            c.as_ptr(),
+            stat.as_mut_ptr(),
+            nix::libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(nix::libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(FsError::Io(err));
+    }
+    let st = unsafe { stat.assume_init() };
+    let kind = match st.st_mode & nix::libc::S_IFMT {
+        nix::libc::S_IFREG => EntryKind::File,
+        nix::libc::S_IFDIR => EntryKind::Dir,
+        nix::libc::S_IFLNK => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    };
+    Ok(Some(EntryStat {
+        kind,
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        dev: st.st_dev,
+        ino: st.st_ino,
+        mode: st.st_mode,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+        ctime_sec: st.st_ctime,
+        ctime_nsec: st.st_ctime_nsec,
+    }))
+}
+
+/// Open a child file no-follow without blocking on a FIFO.
+pub fn open_file_at(parent: RawFd, name: &str) -> Result<File, FsError> {
+    let c = c_name(name)?;
+    let flags =
+        nix::libc::O_RDONLY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC;
+    let raw = unsafe { nix::libc::openat(parent, c.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(FsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { File::from_raw_fd(raw) })
+}
+
+/// Publish a same-directory stage to a final name without replacing an
+/// existing entry (including a symlink).
+pub fn link_at_noreplace(parent: RawFd, from: &str, to: &str) -> Result<(), FsError> {
+    let c_from = c_name(from)?;
+    let c_to = c_name(to)?;
+    let rc = unsafe { nix::libc::linkat(parent, c_from.as_ptr(), parent, c_to.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(FsError::Io(std::io::Error::last_os_error()))
+    }
+}
+
+/// Remove a child entry relative to a directory descriptor; missing is Ok.
+pub fn unlink_at(parent: RawFd, name: &str) -> Result<(), FsError> {
+    let c = c_name(name)?;
+    let rc = unsafe { nix::libc::unlinkat(parent, c.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(nix::libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(FsError::Io(err))
+        }
+    }
+}
+
+/// Fsync a directory descriptor.
+pub fn sync_dir_fd(dir: RawFd) -> Result<(), FsError> {
+    let rc = unsafe { nix::libc::fsync(dir) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(nix::libc::EINVAL) || err.raw_os_error() == Some(nix::libc::EROFS)
+    {
+        return Ok(());
+    }
+    Err(FsError::Io(err))
+}
+
+fn set_fd_mode(fd: RawFd, mode: u32) -> std::io::Result<()> {
+    let rc = unsafe { nix::libc::fchmod(fd, mode as nix::libc::mode_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }

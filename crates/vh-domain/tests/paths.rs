@@ -144,10 +144,7 @@ fn local_paths_round_trip_to_logical_paths() {
 #[test]
 fn durability_classes_and_deletability_are_consistent() {
     assert!(local_path(&Layout::container(), &rel("node/state")).is_some());
-    assert_eq!(
-        local_path(&Layout::container(), &rel("vault/config.json")).is_some(),
-        true
-    );
+    assert!(local_path(&Layout::container(), &rel("vault/config.json")).is_some());
     let l = Layout::container();
     macro_rules! class {
         ($p:expr) => {
@@ -161,4 +158,19 @@ fn durability_classes_and_deletability_are_consistent() {
     assert_eq!(class!("vault/attachments/a"), Some(DurableClass::Bulk));
     assert_eq!(class!("vault/sends/s"), Some(DurableClass::Bulk));
     assert_eq!(class!("vault/db.sqlite3"), None);
+}
+
+#[test]
+fn deletable_paths_require_a_child_below_the_class_directory() {
+    use vh_domain::paths::{is_allowed, is_deletable_relative};
+    for bad in ["vault/attachments", "vault/sends"] {
+        let r = rel(bad);
+        assert!(!is_allowed(&r), "{bad} must not be allowed");
+        assert!(!is_deletable_relative(&r), "{bad} must not be deletable");
+    }
+    for good in ["vault/attachments/a", "vault/sends/s"] {
+        let r = rel(good);
+        assert!(is_allowed(&r));
+        assert!(is_deletable_relative(&r));
+    }
 }

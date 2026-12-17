@@ -169,3 +169,58 @@ fn expired_context_aborts_dump_and_import() {
     assert!(!target.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zero_byte_staged_database_is_rejected_as_invalid() {
+    let dir = scratch("zero-byte");
+    let staged = dir.join("staged.sqlite3");
+    std::fs::write(&staged, b"").unwrap();
+    let target = dir.join("target.sqlite3");
+    let err = import(&staged, &target, &ctx()).unwrap_err();
+    assert!(
+        matches!(err, ImportError::Invalid),
+        "zero-byte staged must be invalid, got {err:?}"
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_sqlite_header_is_classified_invalid() {
+    let dir = scratch("header");
+    let staged = dir.join("staged.sqlite3");
+    let mut bytes = b"SQLite format 3\0".to_vec();
+    bytes.extend_from_slice(&[0xff; 128]);
+    std::fs::write(&staged, bytes).unwrap();
+    let target = dir.join("target.sqlite3");
+    let err = import(&staged, &target, &ctx()).unwrap_err();
+    assert!(
+        matches!(err, ImportError::Invalid),
+        "corrupt header must be invalid, got {err:?}"
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sibling_removal_failure_is_fail_closed_and_leaves_live_database() {
+    let dir = scratch("siblings");
+    let source = dir.join("source.sqlite3");
+    make_db(&source, 2);
+    let staged = dir.join("staged.sqlite3");
+    dump(&source, &staged, &ctx()).unwrap();
+    let target = dir.join("target.sqlite3");
+    let wal = dir.join("target.sqlite3-wal");
+    std::fs::create_dir(&wal).unwrap();
+    let err = import(&staged, &target, &ctx()).unwrap_err();
+    assert!(
+        matches!(err, ImportError::Local),
+        "sibling removal error must be local, got {err:?}"
+    );
+    assert!(
+        !target.exists(),
+        "database must not be published when stale siblings cannot be removed"
+    );
+    assert!(wal.is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
+}

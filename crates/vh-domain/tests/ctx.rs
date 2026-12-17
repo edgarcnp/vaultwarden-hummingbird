@@ -69,3 +69,16 @@ fn timestamps_are_unix_seconds_and_saturate() {
     assert_eq!(now.since(later), None);
     assert_eq!(now.as_unix().saturating_sub(u64::MAX), 0);
 }
+
+#[test]
+fn oversized_timeouts_saturate_without_panicking() {
+    let ctx = Ctx::timeout(Duration::MAX, Cancel::new());
+    assert_eq!(ctx.check(), Ok(()));
+    assert!(
+        ctx.remaining().is_none(),
+        "an unrepresentable deadline is unbounded"
+    );
+    let child = Ctx::unbounded(Cancel::new()).with_timeout(Duration::MAX);
+    assert_eq!(child.check(), Ok(()));
+    assert!(child.remaining().is_none());
+}

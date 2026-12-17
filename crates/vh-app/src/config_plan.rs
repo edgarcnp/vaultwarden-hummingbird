@@ -117,17 +117,17 @@ fn validate_runtime(settings: &Settings) -> Vec<String> {
     let layout = settings.layout();
     let ts = settings.tailscale();
     let state_file = layout.node_state_file();
-    if ts.state() == NodeStateMode::File {
-        if let Ok(meta) = std::fs::symlink_metadata(&state_file)
-            && (!meta.file_type().is_file() || meta.file_type().is_symlink())
-        {
-            errors.push("VH_TAILSCALE_STATE: state file path is not a regular file".into());
-        }
+    if ts.state() == NodeStateMode::File
+        && let Ok(meta) = std::fs::symlink_metadata(&state_file)
+        && (!meta.file_type().is_file() || meta.file_type().is_symlink())
+    {
+        errors.push("VH_TAILSCALE_STATE: state file path is not a regular file".into());
     }
-    let has_identity = ts.state() == NodeStateMode::File && state_has_identity(&state_file);
-    if !has_identity && ts.authkey().is_none() && settings.s3().is_none() {
+    let file_identity = ts.state() == NodeStateMode::File && state_has_identity(&state_file);
+    let sync_with_file_state = ts.state() == NodeStateMode::File && settings.s3().is_some();
+    if ts.authkey().is_none() && !file_identity && !sync_with_file_state {
         errors.push(
-            "VH_TAILSCALE_AUTHKEY: no identity source: set an auth key, keep a valid local Tailscale state file, or configure S3 state sync".into(),
+            "VH_TAILSCALE_AUTHKEY: no identity source: set an auth key, keep a valid local Tailscale state file, or configure S3 state sync with file state".into(),
         );
     }
     if let Some(s3) = settings.s3()
@@ -165,7 +165,7 @@ fn state_has_identity(path: &std::path::Path) -> bool {
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::new();

@@ -1,51 +1,78 @@
-//! S3 ObjectStore adapter: SigV4, path or virtual-host style, capped streaming.
+//! S3 ObjectStore adapter: SigV4, path or virtual-host style, capped streaming,
+//! bounded timeouts/retries, no redirects, and closed-by-default transport.
 mod request;
 mod sigv4;
+mod transfer;
 mod xml;
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use ureq::http::Response;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
-use vh_domain::config::S3Settings;
+use vh_domain::config::{Endpoint, S3Settings, parse_endpoint};
 use vh_domain::content::ContentHash;
 use vh_domain::ctx::Ctx;
 use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError};
 use vh_domain::time::Clock;
 
-use self::request::parse_endpoint;
 use self::xml::parse_list;
+use crate::object_key::validate_key;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const LIST_CAP: usize = 16 * 1024 * 1024;
 const CA_CAP: usize = 1024 * 1024;
+const MAX_ATTEMPTS: u32 = 3;
+const LIST_MAX_PAGES: usize = 256;
+const LIST_MAX_OBJECTS: usize = 500_000;
+const LIST_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+const TIMEOUT_CONNECT: Duration = Duration::from_secs(10);
+const TIMEOUT_SEND_REQUEST: Duration = Duration::from_secs(30);
+const TIMEOUT_RECV_RESPONSE: Duration = Duration::from_secs(30);
+const TIMEOUT_SEND_BODY: Duration = Duration::from_secs(300);
+const TIMEOUT_RECV_BODY: Duration = Duration::from_secs(300);
+const TIMEOUT_GLOBAL: Duration = Duration::from_secs(900);
+const TIMEOUT_PER_CALL: Duration = Duration::from_secs(600);
 
 pub struct S3Store {
     s3: S3Settings,
-    endpoint: request::Endpoint,
+    endpoint: Endpoint,
     agent: ureq::Agent,
     clock: Arc<dyn Clock>,
 }
 
-struct TempGuard(PathBuf);
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+fn not_zero(duration: Duration) -> Duration {
+    if duration.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        duration
     }
+}
+
+fn with_budget<B>(builder: ureq::RequestBuilder<B>, ctx: &Ctx) -> ureq::RequestBuilder<B> {
+    let remaining = ctx.remaining();
+    let cap = |default: Duration| not_zero(remaining.map_or(default, |r| r.min(default)));
+    builder
+        .config()
+        .timeout_resolve(Some(cap(TIMEOUT_CONNECT)))
+        .timeout_connect(Some(cap(TIMEOUT_CONNECT)))
+        .timeout_send_request(Some(cap(TIMEOUT_SEND_REQUEST)))
+        .timeout_recv_response(Some(cap(TIMEOUT_RECV_RESPONSE)))
+        .timeout_send_body(Some(cap(TIMEOUT_SEND_BODY)))
+        .timeout_recv_body(Some(cap(TIMEOUT_RECV_BODY)))
+        .timeout_per_read(Some(cap(TIMEOUT_RECV_RESPONSE)))
+        .timeout_per_write(Some(cap(TIMEOUT_SEND_REQUEST)))
+        .timeout_per_call(Some(cap(TIMEOUT_PER_CALL)))
+        .timeout_global(Some(not_zero(remaining.unwrap_or(TIMEOUT_GLOBAL))))
+        .build()
 }
 
 impl S3Store {
     pub fn new(s3: &S3Settings, clock: Arc<dyn Clock>) -> Result<Self, String> {
         let endpoint = parse_endpoint(s3.endpoint())?;
-        if !s3.path_style() && endpoint.host.starts_with('[') {
+        if !s3.path_style() && endpoint.host.contains(':') {
             return Err("virtual-host style requires a DNS endpoint host".into());
         }
         let mut tls = TlsConfig::builder().provider(TlsProvider::Rustls);
@@ -70,12 +97,20 @@ impl S3Store {
             }
             tls = tls.root_certs(RootCerts::new_with_certs(&certs));
         }
+        let https_only = endpoint.scheme.as_str() == "https";
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .https_only(https_only)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .tls_config(tls.build())
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_send_body(Some(Duration::from_secs(300)))
-            .timeout_recv_body(Some(Duration::from_secs(300)))
+            .timeout_connect(Some(TIMEOUT_CONNECT))
+            .timeout_send_request(Some(TIMEOUT_SEND_REQUEST))
+            .timeout_recv_response(Some(TIMEOUT_RECV_RESPONSE))
+            .timeout_send_body(Some(TIMEOUT_SEND_BODY))
+            .timeout_recv_body(Some(TIMEOUT_RECV_BODY))
+            .timeout_global(Some(TIMEOUT_GLOBAL))
+            .timeout_per_call(Some(TIMEOUT_PER_CALL))
             .build()
             .into();
         Ok(Self {
@@ -86,7 +121,37 @@ impl S3Store {
         })
     }
 
-    fn execute_without_body(
+    fn with_retry<T>(
+        &self,
+        ctx: &Ctx,
+        mut op: impl FnMut() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut attempt = 0u32;
+        loop {
+            ctx.check().map_err(|_| StoreError::Aborted)?;
+            match op() {
+                Ok(value) => return Ok(value),
+                Err(err)
+                    if matches!(err, StoreError::Transient(_)) && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    let backoff = Duration::from_millis(100u64 << attempt);
+                    let delay = match ctx.remaining() {
+                        Some(r) if r.is_zero() => return Err(StoreError::Aborted),
+                        Some(r) => r.min(backoff),
+                        None => backoff,
+                    };
+                    std::thread::sleep(delay);
+                    if ctx.check().is_err() {
+                        return Err(StoreError::Aborted);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn execute_once(
         &self,
         method: &str,
         key: Option<&str>,
@@ -101,7 +166,7 @@ impl S3Store {
             "DELETE" => self.agent.delete(&signed.url),
             _ => return Err(StoreError::Permanent("unsupported S3 method".into())),
         };
-        let response = builder
+        let response = with_budget(builder, ctx)
             .header("Authorization", signed.auth.as_str())
             .header("x-amz-date", signed.amz_date.as_str())
             .header("x-amz-content-sha256", empty_hash.as_str())
@@ -113,30 +178,15 @@ impl S3Store {
         Ok(response)
     }
 
-    fn read_capped(
-        response: Response<ureq::Body>,
-        max_bytes: usize,
-        ctx: &Ctx,
-    ) -> Result<Vec<u8>, StoreError> {
-        let mut reader = response.into_body().into_reader();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            if ctx.check().is_err() {
-                return Err(StoreError::Aborted);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| StoreError::Transient(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > max_bytes {
-                return Err(StoreError::Invalid("object exceeds max_bytes".into()));
-            }
-            out.extend_from_slice(&buf[..n]);
+    fn delete_once(&self, key: &str, ctx: &Ctx) -> Result<(), StoreError> {
+        validate_key(key)?;
+        let response = self.execute_once("DELETE", Some(key), Vec::new(), ctx)?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) || status == 404 {
+            Ok(())
+        } else {
+            Err(status_error(status))
         }
-        Ok(out)
     }
 }
 
@@ -177,23 +227,24 @@ fn checked_hash(bytes: &[u8]) -> Result<String, StoreError> {
 
 impl ObjectStore for S3Store {
     fn put_bytes(&self, key: &str, bytes: &[u8], ctx: &Ctx) -> Result<(), StoreError> {
+        validate_key(key)?;
         if ctx.check().is_err() {
             return Err(StoreError::Aborted);
         }
         let payload_hash = checked_hash(bytes)?;
-        let signed = self.sign("PUT", Some(key), &[], &payload_hash, ctx)?;
-        let response = self
-            .agent
-            .put(&signed.url)
-            .header("Authorization", signed.auth.as_str())
-            .header("x-amz-date", signed.amz_date.as_str())
-            .header("x-amz-content-sha256", payload_hash.as_str())
-            .send(bytes)
-            .map_err(map_ureq)?;
-        if ctx.check().is_err() {
-            return Err(StoreError::Aborted);
-        }
-        check_status(&response)
+        self.with_retry(ctx, || {
+            let signed = self.sign("PUT", Some(key), &[], &payload_hash, ctx)?;
+            let response = with_budget(self.agent.put(&signed.url), ctx)
+                .header("Authorization", signed.auth.as_str())
+                .header("x-amz-date", signed.amz_date.as_str())
+                .header("x-amz-content-sha256", payload_hash.as_str())
+                .send(bytes)
+                .map_err(map_ureq)?;
+            if ctx.check().is_err() {
+                return Err(StoreError::Aborted);
+            }
+            check_status(&response)
+        })
     }
 
     fn put_file(
@@ -204,41 +255,8 @@ impl ObjectStore for S3Store {
         sha256: &ContentHash,
         ctx: &Ctx,
     ) -> Result<(), StoreError> {
-        if ctx.check().is_err() {
-            return Err(StoreError::Aborted);
-        }
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| StoreError::Local(format!("cannot inspect upload: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(StoreError::Local(
-                "upload path is not a regular file".into(),
-            ));
-        }
-        if meta.len() != size {
-            return Err(StoreError::Local("upload size changed".into()));
-        }
-        let cap = usize::try_from(size)
-            .map_err(|_| StoreError::Local("file too large for platform".into()))?;
-        let actual = crate::hash::sha256_file(path, cap)
-            .map_err(|e| StoreError::Local(format!("cannot hash upload: {e}")))?;
-        if &actual != sha256 {
-            return Err(StoreError::Local("upload hash changed".into()));
-        }
-        let file = crate::fs::open_read_nofollow(path)
-            .map_err(|e| StoreError::Local(format!("cannot open upload: {e}")))?;
-        let signed = self.sign("PUT", Some(key), &[], sha256.as_str(), ctx)?;
-        let response = self
-            .agent
-            .put(&signed.url)
-            .header("Authorization", signed.auth.as_str())
-            .header("x-amz-date", signed.amz_date.as_str())
-            .header("x-amz-content-sha256", sha256.as_str())
-            .send(file)
-            .map_err(map_ureq)?;
-        if ctx.check().is_err() {
-            return Err(StoreError::Aborted);
-        }
-        check_status(&response)
+        validate_key(key)?;
+        self.upload_file(key, path, size, sha256, ctx)
     }
 
     fn get_bytes(
@@ -247,15 +265,18 @@ impl ObjectStore for S3Store {
         max_bytes: usize,
         ctx: &Ctx,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let response = self.execute_without_body("GET", Some(key), Vec::new(), ctx)?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&status) {
-            return Err(status_error(status));
-        }
-        Self::read_capped(response, max_bytes, ctx).map(Some)
+        validate_key(key)?;
+        self.with_retry(ctx, || {
+            let response = self.execute_once("GET", Some(key), Vec::new(), ctx)?;
+            let status = response.status().as_u16();
+            if status == 404 {
+                return Ok(None);
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status));
+            }
+            Self::read_capped(response, max_bytes, ctx).map(Some)
+        })
     }
 
     fn get_to_file(
@@ -265,111 +286,40 @@ impl ObjectStore for S3Store {
         expect: &Expect,
         ctx: &Ctx,
     ) -> Result<(), StoreError> {
-        if ctx.check().is_err() {
-            return Err(StoreError::Aborted);
-        }
-        let response = self.execute_without_body("GET", Some(key), Vec::new(), ctx)?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            return Err(StoreError::Missing);
-        }
-        if !(200..300).contains(&status) {
-            return Err(status_error(status));
-        }
-        let parent = dst
-            .parent()
-            .ok_or_else(|| StoreError::Local("destination has no parent".into()))?;
-        let name = dst
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "object".into());
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{name}.s3tmp-{}-{seq}", std::process::id()));
-        let _guard = TempGuard(temp_path.clone());
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temp_path)
-            .map_err(|e| StoreError::Local(format!("cannot create temp file: {e}")))?;
-        let mut reader = response.into_body().into_reader();
-        let mut hasher = Sha256::new();
-        let mut total: u64 = 0;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            if ctx.check().is_err() {
-                return Err(StoreError::Aborted);
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| StoreError::Transient(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            total = total
-                .checked_add(n as u64)
-                .ok_or_else(|| StoreError::Invalid("object exceeds max_bytes".into()))?;
-            if total > expect.max_bytes {
-                return Err(StoreError::Invalid("object exceeds max_bytes".into()));
-            }
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n])
-                .map_err(|e| StoreError::Local(format!("temp write failed: {e}")))?;
-        }
-        file.sync_all()
-            .map_err(|e| StoreError::Local(format!("temp sync failed: {e}")))?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| StoreError::Local(format!("temp chmod failed: {e}")))?;
-        drop(file);
-        if let Some(size) = expect.size
-            && size != total
-        {
-            return Err(StoreError::Invalid(
-                "size does not match expectation".into(),
-            ));
-        }
-        if let Some(want) = &expect.sha256 {
-            let digest = hasher.finalize();
-            let actual = sigv4::hex_encode(&digest);
-            if actual != want.as_str() {
-                return Err(StoreError::Invalid(
-                    "hash does not match expectation".into(),
-                ));
-            }
-        }
-        std::fs::rename(&temp_path, dst)
-            .map_err(|e| StoreError::Local(format!("cannot publish download: {e}")))?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        validate_key(key)?;
+        self.with_retry(ctx, || self.get_to_file_once(key, dst, expect, ctx))
     }
 
     fn head(&self, key: &str, ctx: &Ctx) -> Result<Option<ObjectMeta>, StoreError> {
-        let response = self.execute_without_body("HEAD", Some(key), Vec::new(), ctx)?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&status) {
-            return Err(status_error(status));
-        }
-        let size = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| StoreError::Permanent("missing content-length header".into()))?;
-        Ok(Some(ObjectMeta {
-            size,
-            last_modified: None,
-        }))
+        validate_key(key)?;
+        self.with_retry(ctx, || {
+            let response = self.execute_once("HEAD", Some(key), Vec::new(), ctx)?;
+            let status = response.status().as_u16();
+            if status == 404 {
+                return Ok(None);
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status));
+            }
+            let size = response
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| StoreError::Permanent("missing content-length header".into()))?;
+            Ok(Some(ObjectMeta {
+                size,
+                last_modified: None,
+            }))
+        })
     }
 
     fn list(&self, prefix: &str, ctx: &Ctx) -> Result<Vec<ListedObject>, StoreError> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
-        for _ in 0..10_000 {
+        let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
+        let mut total_bytes = 0usize;
+        for _page in 0..LIST_MAX_PAGES {
             if ctx.check().is_err() {
                 return Err(StoreError::Aborted);
             }
@@ -380,18 +330,36 @@ impl ObjectStore for S3Store {
             if let Some(tok) = &token {
                 query.push(("continuation-token".to_string(), tok.clone()));
             }
-            let response = self.execute_without_body("GET", None, query, ctx)?;
-            let status = response.status().as_u16();
-            if !(200..300).contains(&status) {
-                return Err(status_error(status));
+            let page = self.with_retry(ctx, || {
+                let response = self.execute_once("GET", None, query.clone(), ctx)?;
+                let status = response.status().as_u16();
+                if !(200..300).contains(&status) {
+                    return Err(status_error(status));
+                }
+                let bytes = Self::read_capped(response, LIST_CAP, ctx)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| StoreError::Permanent("listing is not UTF-8".into()))?;
+                let parsed = parse_list(text).map_err(StoreError::Permanent)?;
+                Ok((parsed, bytes.len()))
+            })?;
+            let (page, page_bytes) = page;
+            total_bytes = total_bytes.saturating_add(page_bytes);
+            if total_bytes > LIST_MAX_BYTES {
+                return Err(StoreError::Permanent("listing exceeded byte cap".into()));
             }
-            let bytes = Self::read_capped(response, LIST_CAP, ctx)?;
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| StoreError::Permanent("listing is not UTF-8".into()))?;
-            let page = parse_list(text).map_err(StoreError::Permanent)?;
+            if out.len().saturating_add(page.objects.len()) > LIST_MAX_OBJECTS {
+                return Err(StoreError::Permanent("listing exceeded object cap".into()));
+            }
             out.extend(page.objects);
             match page.next_token {
-                Some(tok) if !tok.is_empty() => token = Some(tok),
+                Some(tok) if !tok.is_empty() => {
+                    if !seen_tokens.insert(tok.clone()) {
+                        return Err(StoreError::Permanent(
+                            "listing repeated continuation token".into(),
+                        ));
+                    }
+                    token = Some(tok);
+                }
                 _ => return Ok(out),
             }
         }
@@ -399,13 +367,8 @@ impl ObjectStore for S3Store {
     }
 
     fn delete(&self, key: &str, ctx: &Ctx) -> Result<(), StoreError> {
-        let response = self.execute_without_body("DELETE", Some(key), Vec::new(), ctx)?;
-        let status = response.status().as_u16();
-        if (200..300).contains(&status) || status == 404 {
-            Ok(())
-        } else {
-            Err(status_error(status))
-        }
+        validate_key(key)?;
+        self.with_retry(ctx, || self.delete_once(key, ctx))
     }
 
     fn delete_many(&self, keys: &[String], ctx: &Ctx) -> Result<(), StoreError> {

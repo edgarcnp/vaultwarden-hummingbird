@@ -31,7 +31,11 @@ pub fn parse_list(xml: &str) -> Result<ListPage, String> {
     let truncated =
         extract_tag(xml, "IsTruncated").is_some_and(|value| value.eq_ignore_ascii_case("true"));
     let next_token = if truncated {
-        extract_tag(xml, "NextContinuationToken").map(|value| xml_unescape(&value))
+        let token = extract_tag(xml, "NextContinuationToken")
+            .map(|value| xml_unescape(&value))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "truncated listing missing continuation token".to_string())?;
+        Some(token)
     } else {
         None
     };
@@ -86,4 +90,19 @@ fn xml_unescape(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_listing_requires_a_non_empty_token() {
+        let missing = "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>";
+        assert!(parse_list(missing).is_err());
+        let empty = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken></ListBucketResult>";
+        assert!(parse_list(empty).is_err());
+        let ok = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>abc</NextContinuationToken></ListBucketResult>";
+        assert_eq!(parse_list(ok).unwrap().next_token.as_deref(), Some("abc"));
+    }
 }

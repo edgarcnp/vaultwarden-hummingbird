@@ -104,9 +104,7 @@ fn env_file_parser_rejects_malformed_lines_duplicates_and_control_chars() {
     ] {
         assert!(parse_env_file(bad).is_err(), "must reject {bad:?}");
     }
-    let errors = parse_env_file("ok=1\nmissing-equals\n")
-        .err()
-        .expect("error");
+    let errors = parse_env_file("ok=1\nmissing-equals\n").expect_err("error");
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].line, 2);
 }
@@ -187,11 +185,17 @@ fn secret_settings_are_redacted_in_debug() {
             ("VH_S3_BUCKET", "vault-bucket"),
             ("VH_S3_ACCESS_KEY", "AKIAACCESS"),
             ("VH_S3_SECRET_KEY", "super-secret-key"),
+            ("VAULTWARDEN_ADMIN_TOKEN", "admin-token-secret"),
         ],
         &[],
     );
     let dbg = format!("{s:?}");
-    for secret in ["tskey-secret-value", "super-secret-key", "AKIAACCESS"] {
+    for secret in [
+        "tskey-secret-value",
+        "super-secret-key",
+        "AKIAACCESS",
+        "admin-token-secret",
+    ] {
         assert!(!dbg.contains(secret), "secret leaked in Debug: {dbg}");
     }
 }

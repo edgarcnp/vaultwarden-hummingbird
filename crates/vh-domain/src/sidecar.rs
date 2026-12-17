@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::paths::RelativePath;
+use crate::paths::{RelativePath, is_allowed};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodecError {
@@ -26,6 +26,22 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+/// Split a line-oriented codec strictly: LF only, no CR, and a required
+/// trailing newline. An empty input yields no lines so callers report a
+/// missing header consistently.
+pub fn strict_lines(input: &str) -> Result<Vec<&str>, CodecError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    if input.contains('\r') {
+        return Err(CodecError::new(0, "carriage return is not allowed"));
+    }
+    let Some(body) = input.strip_suffix('\n') else {
+        return Err(CodecError::new(0, "missing trailing newline"));
+    };
+    Ok(body.split('\n').collect())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathSet {
@@ -76,20 +92,26 @@ impl PathSet {
         if input.len() > max_bytes {
             return Err(CodecError::new(0, "input exceeds byte cap"));
         }
-        let mut lines = input.lines();
-        match lines.next() {
+        let lines = strict_lines(input)?;
+        match lines.first().copied() {
             Some(first) if first == header => {}
             Some(_) => return Err(CodecError::new(1, "wrong header")),
             None => return Err(CodecError::new(1, "missing header")),
         }
         let mut set = Self::default();
-        for (idx, line) in lines.enumerate() {
+        for (idx, line) in lines.iter().skip(1).enumerate() {
             let line_no = idx + 2;
             if line.is_empty() {
                 return Err(CodecError::new(line_no, "empty line"));
             }
             let path =
                 RelativePath::parse(line).map_err(|e| CodecError::new(line_no, e.to_string()))?;
+            if !is_allowed(&path) {
+                return Err(CodecError::new(
+                    line_no,
+                    "path is outside the durable-set allowlist",
+                ));
+            }
             if !set.insert(path) {
                 return Err(CodecError::new(line_no, "duplicate path"));
             }

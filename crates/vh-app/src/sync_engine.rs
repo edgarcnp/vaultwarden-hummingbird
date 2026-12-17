@@ -1,22 +1,22 @@
 //! State-sync engine: manifest/tombstone protocol over an ObjectStore.
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 
 use vh_domain::config::{S3Settings, Settings};
 use vh_domain::content::ContentHash;
-use vh_domain::ctx::Ctx;
-use vh_domain::paths::{DurableClass, Layout, RelativePath, durable_class, local_path};
+use vh_domain::ctx::{Cancel, Ctx};
+use vh_domain::paths::{DurableClass, Layout, RelativePath, durable_class};
 use vh_domain::ports::{Expect, ObjectStore, StoreError};
 use vh_domain::sync::{PushInput, PushRefusal, SyncManifest, Tombstones, plan_push};
 use vh_domain::time::Clock;
-use vh_platform::fs;
+use vh_platform::fs::{self, EntryKind};
 
 use crate::identity::sidecar_identity;
 use crate::scan::{MAX_OBJECT_BYTES, ScanError, scan_local};
 use crate::sync_sidecars::SyncSidecars;
 
 const META_MAX_BYTES: usize = 4 * 1024 * 1024;
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreScope {
@@ -40,6 +40,7 @@ pub enum SyncOutcome {
     Failed(String),
 }
 
+#[derive(Debug)]
 enum OpError {
     Aborted,
     Failed(String),
@@ -60,6 +61,39 @@ pub struct SyncEngine<'a> {
     store: &'a dyn ObjectStore,
     clock: &'a dyn Clock,
     sidecar_id: String,
+}
+
+struct Destination {
+    root: PathBuf,
+    parents: Vec<String>,
+    final_name: String,
+    mode: u32,
+}
+
+fn destination(layout: &Layout, path: &RelativePath) -> Result<Destination, String> {
+    let parts: Vec<&str> = path.components().collect();
+    let (root, rest, mode) = match parts.as_slice() {
+        ["vault", rest @ ..] if !rest.is_empty() => {
+            (layout.data_root().to_path_buf(), rest.to_vec(), 0o770)
+        }
+        ["node", "state"] => (layout.node_dir(), vec!["tailscaled.state"], 0o700),
+        ["node", "certs", rest @ ..] if !rest.is_empty() => {
+            let mut components = Vec::with_capacity(rest.len() + 1);
+            components.push("certs");
+            components.extend_from_slice(rest);
+            (layout.node_dir(), components, 0o700)
+        }
+        _ => return Err(format!("manifest path not mapped: {path}")),
+    };
+    let Some((last, parents)) = rest.split_last() else {
+        return Err(format!("manifest path not mapped: {path}"));
+    };
+    Ok(Destination {
+        root,
+        parents: parents.iter().map(|s| (*s).to_owned()).collect(),
+        final_name: (*last).to_owned(),
+        mode,
+    })
 }
 
 impl<'a> SyncEngine<'a> {
@@ -90,6 +124,11 @@ impl<'a> SyncEngine<'a> {
             ScanError::Aborted => OpError::Aborted,
             ScanError::Invalid(msg) => OpError::Failed(msg),
         }
+    }
+
+    fn flush_sidecars(layout: &Layout, id: &str, sidecars: &SyncSidecars) -> Result<(), String> {
+        let ctx = Ctx::unbounded(Cancel::new());
+        sidecars.save(layout, id, &ctx)
     }
 
     fn read_manifest(&self, ctx: &Ctx) -> Result<Option<SyncManifest>, OpError> {
@@ -178,16 +217,38 @@ impl<'a> SyncEngine<'a> {
             if ctx.check().is_err() {
                 return Err(OpError::Aborted);
             }
-            let path = local_path(&self.layout, &upload.path).ok_or_else(|| {
-                OpError::Failed(format!("upload path not allowlisted: {}", upload.path))
-            })?;
+            let Some(path) = vh_domain::paths::local_path(&self.layout, &upload.path) else {
+                return Err(OpError::Failed(format!(
+                    "upload path not allowlisted: {}",
+                    upload.path
+                )));
+            };
             let key = self.key(&format!("objects/{}", upload.object));
-            self.store
-                .put_file(&key, &path, upload.size, &upload.object, ctx)?;
+            if let Err(err) = self
+                .store
+                .put_file(&key, &path, upload.size, &upload.object, ctx)
+            {
+                if matches!(&err, StoreError::Aborted) || ctx.check().is_err() {
+                    return Err(OpError::Aborted);
+                }
+                sidecars.repair.insert(upload.path.clone());
+                if let Err(save_err) =
+                    Self::flush_sidecars(&self.layout, &self.sidecar_id, &sidecars)
+                {
+                    eprintln!("supervisor: cannot save repair sidecar: {save_err}");
+                }
+                return Err(OpError::Failed(format!(
+                    "cannot upload {}: {err}",
+                    upload.path
+                )));
+            }
             uploaded += 1;
             uploaded_paths.insert(upload.path.clone());
         }
 
+        if ctx.check().is_err() {
+            return Err(OpError::Aborted);
+        }
         let tombstones_changed = plan.tombstones != remote_tombstones;
         if tombstones_changed {
             self.store.put_bytes(
@@ -235,6 +296,9 @@ impl<'a> SyncEngine<'a> {
             self.store.delete_many(&gc_keys, ctx)?;
         }
 
+        if ctx.check().is_err() {
+            return Err(OpError::Aborted);
+        }
         let remote_changed = uploaded > 0 || plan.manifest_changed || tombstones_changed;
         if remote_changed {
             Ok(SyncOutcome::Pushed {
@@ -264,6 +328,29 @@ impl<'a> SyncEngine<'a> {
         let tombstones = self.read_tombstones(ctx)?;
         let mut sidecars =
             SyncSidecars::load(&self.layout, &self.sidecar_id).map_err(OpError::Failed)?;
+        let result = self.restore_entries(scope, &manifest, &tombstones, ctx, &mut sidecars);
+        let flushed = Self::flush_sidecars(&self.layout, &self.sidecar_id, &sidecars);
+        match (result, flushed) {
+            (Ok(outcome), Ok(())) => Ok(outcome),
+            (Ok(_), Err(e)) => Err(OpError::Failed(format!(
+                "cannot save restore sidecars: {e}"
+            ))),
+            (Err(err), Err(save_err)) => {
+                eprintln!("supervisor: cannot flush restore sidecars: {save_err}");
+                Err(err)
+            }
+            (Err(err), Ok(())) => Err(err),
+        }
+    }
+
+    fn restore_entries(
+        &self,
+        scope: RestoreScope,
+        manifest: &SyncManifest,
+        tombstones: &Tombstones,
+        ctx: &Ctx,
+        sidecars: &mut SyncSidecars,
+    ) -> Result<SyncOutcome, OpError> {
         let mut pulled = 0usize;
         let mut failures = 0usize;
 
@@ -272,14 +359,29 @@ impl<'a> SyncEngine<'a> {
                 continue;
             }
             if tombstones.get(path).is_some() {
+                sidecars.incomplete.remove(path);
                 continue;
             }
-            let Some(dst) = local_path(&self.layout, path) else {
-                return Err(OpError::Failed(format!("manifest path not mapped: {path}")));
+            let dest = destination(&self.layout, path).map_err(OpError::Failed)?;
+            let parent = match prepare_parent(&dest) {
+                Ok(parent) => parent,
+                Err(_) => {
+                    sidecars.incomplete.insert(path.clone());
+                    failures += 1;
+                    continue;
+                }
             };
-            match std::fs::symlink_metadata(&dst) {
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match fs::stat_at(parent.as_raw_fd(), &dest.final_name) {
+                Ok(Some(stat)) => {
+                    if stat.kind == EntryKind::File {
+                        sidecars.incomplete.remove(path);
+                        continue;
+                    }
+                    sidecars.incomplete.insert(path.clone());
+                    failures += 1;
+                    continue;
+                }
+                Ok(None) => {}
                 Err(_) => {
                     sidecars.incomplete.insert(path.clone());
                     failures += 1;
@@ -287,27 +389,10 @@ impl<'a> SyncEngine<'a> {
                 }
             }
             if ctx.check().is_err() {
-                let _ = sidecars.save(&self.layout, &self.sidecar_id, ctx);
                 return Err(OpError::Aborted);
             }
-            let Some(parent) = dst.parent() else {
-                return Err(OpError::Failed(format!(
-                    "restore destination has no parent: {path}"
-                )));
-            };
-            if fs::ensure_dir(parent, 0o700).is_err() {
-                sidecars.incomplete.insert(path.clone());
-                failures += 1;
-                continue;
-            }
-            if fs::ensure_dir(&self.layout.staging_dir(), 0o700).is_err() {
-                return Err(OpError::Failed("cannot prepare staging directory".into()));
-            }
-            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let stage = self
-                .layout
-                .staging_dir()
-                .join(format!("restore-{}-{seq}", entry.hash));
+            let stage_name = format!(".{}.restore-{}", dest.final_name, fs::unique_suffix());
+            let stage = fs::fd_child_path(&parent, &stage_name);
             let key = self.key(&format!("objects/{}", entry.hash));
             let expect = Expect {
                 size: Some(entry.size),
@@ -317,30 +402,30 @@ impl<'a> SyncEngine<'a> {
             match self.store.get_to_file(&key, &stage, &expect, ctx) {
                 Ok(()) => {}
                 Err(StoreError::Aborted) => {
-                    let _ = std::fs::remove_file(&stage);
-                    let _ = sidecars.save(&self.layout, &self.sidecar_id, ctx);
+                    let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
                     return Err(OpError::Aborted);
                 }
                 Err(_) => {
-                    let _ = std::fs::remove_file(&stage);
+                    let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
                     sidecars.incomplete.insert(path.clone());
                     failures += 1;
                     continue;
                 }
             }
             if ctx.check().is_err() {
-                let _ = std::fs::remove_file(&stage);
-                let _ = sidecars.save(&self.layout, &self.sidecar_id, ctx);
+                let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
                 return Err(OpError::Aborted);
             }
-            let published = std::fs::hard_link(&stage, &dst);
-            let _ = std::fs::remove_file(&stage);
+            let published =
+                fs::link_at_noreplace(parent.as_raw_fd(), &stage_name, &dest.final_name);
+            let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
             match published {
                 Ok(()) => {
+                    let _ = fs::sync_dir_fd(parent.as_raw_fd());
                     pulled += 1;
                     sidecars.incomplete.remove(path);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.is_already_exists() => {
                     sidecars.incomplete.remove(path);
                 }
                 Err(_) => {
@@ -350,20 +435,28 @@ impl<'a> SyncEngine<'a> {
             }
         }
 
-        sidecars
-            .save(&self.layout, &self.sidecar_id, ctx)
-            .map_err(|m| {
-                if ctx.check().is_err() {
-                    OpError::Aborted
-                } else {
-                    OpError::Failed(m)
-                }
-            })?;
+        let live: BTreeSet<&RelativePath> = manifest.entries().map(|(path, _)| path).collect();
+        let stale: Vec<RelativePath> = sidecars
+            .incomplete
+            .iter()
+            .filter(|path| !live.contains(*path))
+            .cloned()
+            .collect();
+        for path in stale {
+            sidecars.incomplete.remove(&path);
+        }
+
         Ok(SyncOutcome::Restored {
             pulled,
             incomplete: failures,
         })
     }
+}
+
+fn prepare_parent(dest: &Destination) -> Result<std::os::fd::OwnedFd, String> {
+    fs::ensure_root_dir(&dest.root, dest.mode).map_err(|e| e.to_string())?;
+    let parents: Vec<&str> = dest.parents.iter().map(String::as_str).collect();
+    fs::open_dir_beneath(&dest.root, &parents, dest.mode).map_err(|e| e.to_string())
 }
 
 fn scope_matches(scope: RestoreScope, layout: &Layout, path: &RelativePath) -> bool {
@@ -376,6 +469,9 @@ fn scope_matches(scope: RestoreScope, layout: &Layout, path: &RelativePath) -> b
 
 fn describe_refusal(refusal: PushRefusal) -> String {
     match refusal {
+        PushRefusal::InvalidPath(path) => {
+            format!("push input contains a non-allowlisted path: {path}")
+        }
         PushRefusal::CriticalMissing(path) => format!("critical path missing: {path}"),
         PushRefusal::MassDeletion {
             tombstoned,

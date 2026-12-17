@@ -89,6 +89,8 @@ fn manifest_round_trips_strictly_and_orders_by_generation() {
         format!("vh-backup-v1\n1 db-1 10 {}\n2 db-1 10 {}\n", h('a'), h('b')),
         format!("vh-backup-v1\n1 db-1 nope {}\n", h('a')),
         format!("vh-backup-v1\n1 db-1 10 {}\n\n", h('a')),
+        format!("vh-backup-v1\n1 db-1 10 {}", h('a')),
+        format!("vh-backup-v1\r\n1 db-1 10 {}\r\n", h('a')),
     ] {
         assert!(
             BackupManifest::decode(&bad, 4096).is_err(),
@@ -133,6 +135,8 @@ fn lineage_codec_is_strict() {
         "vh-lineage-v1\nnope\n",
         "vh-lineage-v1\n42\n43\n",
         "vh-lineage-v1\n42\n\n",
+        "vh-lineage-v1\n42",
+        "vh-lineage-v1\r\n42\r\n",
     ] {
         assert!(decode_lineage(bad, 1024).is_err(), "accepted {bad:?}");
     }

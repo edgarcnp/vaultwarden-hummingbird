@@ -152,11 +152,17 @@ fn runtime_requires_an_identity_source_and_accepts_real_state_or_authkey() {
         s.unwrap().settings().tailscale().state(),
         NodeStateMode::File
     );
-    // But explicit memory state has no persisted local identity.
+    // Explicit memory state has no persisted local identity, so S3 sync
+    // cannot supply one at the next boot; an auth key is required.
     pairs.push(pair("VH_TAILSCALE_STATE", "memory"));
     assert!(
+        matches!(load_with(&l, &pairs), Err(PlanError::Runtime(_))),
+        "memory state plus S3 needs an auth key: {pairs:?}"
+    );
+    pairs.push(auth());
+    assert!(
         load_with(&l, &pairs).is_ok(),
-        "sync restores state? {pairs:?}"
+        "auth key covers memory state: {pairs:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -217,5 +223,20 @@ fn production_load_reads_process_environment_without_needing_env_file() {
     let result = load(&l);
     unsafe { std::env::remove_var("VH_TAILSCALE_AUTHKEY") };
     assert!(result.is_ok(), "{result:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_plan_debug_redacts_vault_environment_values() {
+    let root = scratch("debug-redact");
+    let l = layout(&root);
+    let env = vec![auth(), pair("VAULTWARDEN_ADMIN_TOKEN", "plan-secret-token")];
+    let plan = load_with(&l, &env).expect("plan");
+    let dbg = format!("{plan:?}");
+    assert!(
+        !dbg.contains("plan-secret-token"),
+        "secret leaked in ConfigPlan Debug: {dbg}"
+    );
+    assert!(dbg.contains("ADMIN_TOKEN"), "key context missing: {dbg}");
     let _ = std::fs::remove_dir_all(&root);
 }

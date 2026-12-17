@@ -194,7 +194,7 @@ pub fn resolve(
 }
 
 fn parse_bool(src: &Sources<'_>, key: &str, errors: &mut Vec<ConfigError>) -> Option<bool> {
-    let Some(raw) = src.raw(key) else { return None };
+    let raw = src.raw(key)?;
     match raw.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),

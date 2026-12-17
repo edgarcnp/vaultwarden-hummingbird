@@ -23,9 +23,11 @@ impl Clock for TestClock {
     }
 }
 
+type RequestLog = Vec<(String, String, BTreeMap<String, String>)>;
+
 struct FakeS3 {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
-    requests: Mutex<Vec<(String, String, BTreeMap<String, String>)>>,
+    requests: Mutex<RequestLog>,
     addr: std::net::SocketAddr,
 }
 
@@ -391,4 +393,143 @@ fn cancelled_context_refuses_without_network() {
         StoreError::Aborted
     );
     assert_eq!(server.count(), 0);
+}
+
+fn store_with_endpoint(endpoint: &str) -> S3Store {
+    let pairs = vec![
+        ("VH_S3_ENDPOINT".into(), endpoint.to_string()),
+        ("VH_S3_ALLOW_HTTP".into(), "true".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+    ];
+    let layout = Layout::new("/tmp/vh-s3-data", "/tmp/vh-s3-state");
+    let settings = resolve(&pairs, &[], layout).expect("config");
+    S3Store::new(settings.s3().unwrap(), Arc::new(TestClock)).expect("store")
+}
+
+fn read_one_request(stream: &mut TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+    loop {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) => break,
+            Ok(_) if h == "\r\n" || h == "\n" => break,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn redirects_are_not_followed() {
+    let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&target_hits);
+    std::thread::spawn(move || {
+        for stream in target.incoming().flatten() {
+            hits.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            read_one_request(&mut stream);
+            let body = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    let s = store_with_endpoint(&format!("http://{addr}"));
+    let err = s.get_bytes("team/x", 16, &ctx()).unwrap_err();
+    assert!(matches!(err, StoreError::Permanent(_)), "got {err:?}");
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn stalled_response_is_bounded_by_the_context_deadline() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            read_one_request(&mut stream);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+    let s = store_with_endpoint(&format!("http://{addr}"));
+    let cancel = Cancel::new();
+    let deadline = Ctx::timeout(std::time::Duration::from_millis(150), cancel);
+    let start = std::time::Instant::now();
+    let result = s.get_bytes("team/x", 16, &deadline);
+    assert!(result.is_err());
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "stalled response held the call past its deadline: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn truncated_listing_without_token_is_rejected() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            read_one_request(&mut stream);
+            let body = "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>";
+            reply(&mut stream, 200, "OK", body.as_bytes(), false);
+        }
+    });
+    let s = store_with_endpoint(&format!("http://{addr}"));
+    let err = s.list("team/", &ctx()).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Permanent(msg) if msg.contains("truncated listing")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn repeated_continuation_token_is_rejected() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = Arc::clone(&calls);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            server_calls.fetch_add(1, Ordering::SeqCst);
+            read_one_request(&mut stream);
+            let body = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>same</NextContinuationToken><Contents><Key>team/a</Key><Size>1</Size></Contents></ListBucketResult>";
+            reply(&mut stream, 200, "OK", body.as_bytes(), false);
+        }
+    });
+    let s = store_with_endpoint(&format!("http://{addr}"));
+    let err = s.list("team/", &ctx()).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Permanent(msg) if msg.contains("repeated continuation token")),
+        "got {err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn keys_are_validated_consistently_with_the_memory_store() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    for key in ["", "bad\nkey", &("k".repeat(1025))] {
+        assert!(
+            matches!(s.get_bytes(key, 10, &ctx()), Err(StoreError::Permanent(_))),
+            "key {key:?} must be rejected"
+        );
+        assert!(matches!(
+            s.put_bytes(key, b"x", &ctx()),
+            Err(StoreError::Permanent(_))
+        ));
+    }
 }

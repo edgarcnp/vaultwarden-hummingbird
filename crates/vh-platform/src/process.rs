@@ -3,7 +3,7 @@
 //! by a watcher thread.
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,33 +47,30 @@ impl ProcessHost for SystemProcessHost {
         unsafe {
             command.pre_exec(move || pre_exec_setup(ruleset_fd, proc_self_access));
         }
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|e| format!("cannot spawn process: {e}"))?;
         drop(ruleset);
         let pid = child.id();
+        // The watcher uses waitid/waitpid on the PID directly; the Child handle
+        // only owns stdio descriptors, so release it without reaping.
+        drop(child);
         let shared: SharedStatus = Arc::new((Mutex::new(None), Condvar::new()));
         let watcher_shared = Arc::clone(&shared);
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(format!("vh-child-{pid}"))
-            .spawn(move || {
-                let result = child
-                    .wait()
-                    .map(|status| ExitStatus {
-                        code: status.code(),
-                        signal: status.signal(),
-                    })
-                    .map_err(|e| format!("wait failed: {e}"));
-                let (lock, cv) = &*watcher_shared;
-                let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                *slot = Some(result);
-                cv.notify_all();
-            })
-            .map_err(|e| format!("cannot start child watcher: {e}"))?;
-        Ok(Box::new(SystemChild {
-            pid,
-            status: shared,
-        }))
+            .spawn(move || watch_child(pid, watcher_shared))
+        {
+            Ok(_) => Ok(Box::new(SystemChild {
+                pid,
+                status: shared,
+            })),
+            Err(e) => {
+                let _ = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+                reap_child(pid);
+                Err(format!("cannot start child watcher: {e}"))
+            }
+        }
     }
 }
 
@@ -135,12 +132,85 @@ impl ChildProcess for SystemChild {
             Signal::Int => libc::SIGINT,
             Signal::Quit => libc::SIGQUIT,
         };
+        let (lock, _) = &*self.status;
+        let slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // The watcher publishes exit status before reaping, so a None slot
+        // means the PID cannot have been reused yet while we hold the lock.
+        if slot.is_some() {
+            return Ok(());
+        }
         let rc = unsafe { libc::kill(-(self.pid as i32), signum) };
         if rc == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
             Ok(())
         } else {
-            Err(std::io::Error::last_os_error().to_string())
+            Err(error.to_string())
         }
+    }
+}
+
+fn watch_child(pid: u32, shared: SharedStatus) {
+    let result = wait_child_exit(pid);
+    {
+        let (lock, cv) = &*shared;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(result);
+        cv.notify_all();
+    }
+    // Reap only after publishing the status; until then signaling cannot race
+    // with PID/PGID reuse. Any later signal observes the published status.
+    reap_child(pid);
+}
+
+fn wait_child_exit(pid: u32) -> Result<ExitStatus, String> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            let status = unsafe { info.si_status() };
+            if info.si_code == libc::CLD_EXITED {
+                return Ok(ExitStatus {
+                    code: Some(status),
+                    signal: None,
+                });
+            }
+            return Ok(ExitStatus {
+                code: None,
+                signal: Some(status),
+            });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("waitid failed: {error}"));
+    }
+}
+
+fn reap_child(pid: u32) {
+    loop {
+        let mut status: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        if rc == pid as libc::pid_t {
+            return;
+        }
+        if rc == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+        }
+        return;
     }
 }
 

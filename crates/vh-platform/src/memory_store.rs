@@ -1,5 +1,6 @@
 //! In-memory ObjectStore adapter for tests and local use.
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -10,9 +11,8 @@ use vh_domain::time::Clock;
 
 use crate::clock::SystemClock;
 use crate::fs;
-use crate::hash::{sha256_bytes, sha256_file};
-
-const MAX_KEY_BYTES: usize = 1024;
+use crate::hash::sha256_bytes;
+use crate::object_key::validate_key;
 
 struct Stored {
     bytes: Vec<u8>,
@@ -41,13 +41,6 @@ impl MemoryObjectStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Stored>> {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn validate_key(key: &str) -> Result<(), StoreError> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES || key.chars().any(char::is_control) {
-        return Err(StoreError::Permanent("invalid object key".into()));
-    }
-    Ok(())
 }
 
 fn checked(ctx: &Ctx) -> Result<(), StoreError> {
@@ -80,11 +73,22 @@ impl ObjectStore for MemoryObjectStore {
         checked(ctx)?;
         validate_key(key)?;
         let cap = usize::try_from(size).map_err(|_| StoreError::Local("file too large".into()))?;
-        let bytes = fs::read_capped(path, cap).map_err(|e| StoreError::Local(e.to_string()))?;
+        let file = crate::fs::open_read_nofollow(path)
+            .map_err(|e| StoreError::Local(format!("cannot open upload: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| StoreError::Local(format!("cannot inspect upload: {e}")))?;
+        if !meta.is_file() || meta.len() != size {
+            return Err(StoreError::Local("file size changed before upload".into()));
+        }
+        let mut bytes = Vec::with_capacity(cap);
+        file.take((size).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| StoreError::Local(e.to_string()))?;
         if bytes.len() as u64 != size {
             return Err(StoreError::Local("file size changed before upload".into()));
         }
-        let actual = sha256_file(path, cap).map_err(|e| StoreError::Local(e.to_string()))?;
+        let actual = sha256_bytes(&bytes).map_err(|e| StoreError::Local(e.to_string()))?;
         if &actual != sha256 {
             return Err(StoreError::Local(
                 "file content changed before upload".into(),

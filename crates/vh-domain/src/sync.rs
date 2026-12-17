@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::ContentHash;
 use crate::paths::{RelativePath, is_allowed, is_deletable_relative};
-use crate::sidecar::CodecError;
+use crate::sidecar::{CodecError, strict_lines};
 use crate::time::Timestamp;
 
 pub const SYNC_MANIFEST_HEADER: &str = "vh-sync-v1";
@@ -62,14 +62,14 @@ impl SyncManifest {
         if input.len() > max_bytes {
             return Err(CodecError::new(0, "manifest exceeds byte cap"));
         }
-        let mut lines = input.lines();
-        match lines.next() {
+        let lines = strict_lines(input)?;
+        match lines.first().copied() {
             Some(first) if first == SYNC_MANIFEST_HEADER => {}
             Some(_) => return Err(CodecError::new(1, "wrong manifest header")),
             None => return Err(CodecError::new(1, "missing manifest header")),
         }
         let mut manifest = Self::default();
-        for (idx, line) in lines.enumerate() {
+        for (idx, line) in lines.iter().skip(1).enumerate() {
             let line_no = idx + 2;
             if line.is_empty() {
                 return Err(CodecError::new(line_no, "empty manifest line"));
@@ -148,14 +148,14 @@ impl Tombstones {
         if input.len() > max_bytes {
             return Err(CodecError::new(0, "tombstones exceed byte cap"));
         }
-        let mut lines = input.lines();
-        match lines.next() {
+        let lines = strict_lines(input)?;
+        match lines.first().copied() {
             Some(first) if first == TOMBSTONE_HEADER => {}
             Some(_) => return Err(CodecError::new(1, "wrong tombstones header")),
             None => return Err(CodecError::new(1, "missing tombstones header")),
         }
         let mut out = Self::default();
-        for (idx, line) in lines.enumerate() {
+        for (idx, line) in lines.iter().skip(1).enumerate() {
             let line_no = idx + 2;
             if line.is_empty() {
                 return Err(CodecError::new(line_no, "empty tombstone line"));
@@ -178,8 +178,11 @@ impl Tombstones {
                 .map_err(|_| CodecError::new(line_no, "invalid size"))?;
             let path = RelativePath::parse(parts[3])
                 .map_err(|e| CodecError::new(line_no, e.to_string()))?;
-            if !is_deletable_relative(&path) {
-                return Err(CodecError::new(line_no, "path is not deletable"));
+            if !is_allowed(&path) || !is_deletable_relative(&path) {
+                return Err(CodecError::new(
+                    line_no,
+                    "path is not an allowlisted deletable path",
+                ));
             }
             if out
                 .insert(
@@ -236,12 +239,51 @@ pub struct PushPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushRefusal {
+    InvalidPath(RelativePath),
     CriticalMissing(RelativePath),
     MassDeletion { tombstoned: usize, manifest: usize },
 }
 
+fn validate_push_input(input: &PushInput) -> Result<(), PushRefusal> {
+    let invalid = |path: &RelativePath| Err(PushRefusal::InvalidPath(path.clone()));
+    for path in input.local.keys() {
+        if !is_allowed(path) {
+            return invalid(path);
+        }
+    }
+    if let Some(manifest) = &input.remote_manifest {
+        for (path, _) in manifest.entries() {
+            if !is_allowed(path) {
+                return invalid(path);
+            }
+        }
+    }
+    for (path, _) in input.remote_tombstones.iter() {
+        if !is_allowed(path) || !is_deletable_relative(path) {
+            return invalid(path);
+        }
+    }
+    for path in input.missing.keys() {
+        if !is_allowed(path) || !is_deletable_relative(path) {
+            return invalid(path);
+        }
+    }
+    for path in &input.incomplete {
+        if !is_allowed(path) {
+            return invalid(path);
+        }
+    }
+    for path in &input.repair {
+        if !is_allowed(path) {
+            return invalid(path);
+        }
+    }
+    Ok(())
+}
+
 /// Plan a push from observed local/remote state without doing any I/O.
 pub fn plan_push(input: &PushInput) -> Result<PushPlan, PushRefusal> {
+    validate_push_input(input)?;
     let now = input.now;
     let old_manifest = input.remote_manifest.clone().unwrap_or_default();
     let mut new_manifest = SyncManifest::default();
@@ -321,9 +363,9 @@ pub fn plan_push(input: &PushInput) -> Result<PushPlan, PushRefusal> {
             hash: local.hash.clone(),
             size: local.size,
         };
-        let changed = old_manifest.get(path) != Some(&target);
+        let remote_missing = !input.remote_objects.contains(&local.hash);
         let repair = input.repair.contains(path);
-        if (changed || repair) && (!input.remote_objects.contains(&local.hash) || repair) {
+        if remote_missing || repair {
             uploads.push(Upload {
                 path: path.clone(),
                 object: local.hash.clone(),
@@ -333,7 +375,7 @@ pub fn plan_push(input: &PushInput) -> Result<PushPlan, PushRefusal> {
         new_manifest.insert(path.clone(), target);
     }
     missing_out
-        .retain(|path, _| input.local.get(path).is_none() && new_manifest.get(path).is_some());
+        .retain(|path, _| !input.local.contains_key(path) && new_manifest.get(path).is_some());
 
     let manifest_changed = match &input.remote_manifest {
         Some(old) => old != &new_manifest,

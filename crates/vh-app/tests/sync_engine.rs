@@ -275,3 +275,333 @@ fn cancelled_context_aborts_push() {
     assert_eq!(eng.push(&Ctx::unbounded(cancel)), SyncOutcome::Aborted);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn push_uploads_unchanged_file_when_remote_object_is_missing() {
+    let root = scratch("repair-missing-object");
+    let l = layout(&root);
+    let settings = settings_for(&l);
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&l.data_root().join("config.json"), b"cfg");
+    let eng = engine(&settings, &store, &clock);
+    assert_eq!(
+        eng.push(&ctx()),
+        SyncOutcome::Pushed {
+            uploaded: 1,
+            manifest_updated: true
+        }
+    );
+    let hash = vh_platform::hash::sha256_bytes(b"cfg").unwrap();
+    let object_key = format!("team/objects/{hash}");
+    store.delete(&object_key, &ctx()).unwrap();
+    assert!(store.head(&object_key, &ctx()).unwrap().is_none());
+
+    let again = eng.push(&ctx());
+    assert_eq!(
+        again,
+        SyncOutcome::Pushed {
+            uploaded: 1,
+            manifest_updated: false
+        },
+        "deleted remote object must be re-uploaded"
+    );
+    assert!(store.head(&object_key, &ctx()).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_works_when_data_and_state_are_on_different_filesystems() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = std::env::temp_dir();
+    let shm = PathBuf::from("/dev/shm");
+    if !shm.is_dir() {
+        return;
+    }
+    let shm_probe = shm.join(format!("vh-sync-dev-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&shm_probe);
+    if std::fs::create_dir(&shm_probe).is_err() {
+        return;
+    }
+    let different =
+        std::fs::metadata(&shm_probe).unwrap().dev() != std::fs::metadata(&tmp).unwrap().dev();
+    let _ = std::fs::remove_dir_all(&shm_probe);
+    if !different {
+        return;
+    }
+
+    let producer_root = scratch("crossfs-producer");
+    let pl = layout(&producer_root);
+    let ps = settings_for(&pl);
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&pl.data_root().join("config.json"), b"cfg");
+    write(&pl.data_root().join("attachments/a"), b"attachment");
+    let producer = engine(&ps, &store, &clock);
+    assert!(matches!(producer.push(&ctx()), SyncOutcome::Pushed { .. }));
+
+    let consumer_data = shm.join(format!(
+        "vh-sync-crossfs-data-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let consumer_state = scratch("crossfs-state");
+    let _ = std::fs::remove_dir_all(&consumer_data);
+    std::fs::create_dir_all(&consumer_data).unwrap();
+    std::fs::set_permissions(&consumer_data, std::fs::Permissions::from_mode(0o770)).unwrap();
+    let cl = Layout::new(&consumer_data, &consumer_state);
+    let cs = settings_for(&cl);
+    let consumer = engine(&cs, &store, &clock);
+    assert_eq!(
+        consumer.restore(RestoreScope::Critical, &ctx()),
+        SyncOutcome::Restored {
+            pulled: 1,
+            incomplete: 0
+        }
+    );
+    assert_eq!(
+        std::fs::read(consumer_data.join("config.json")).unwrap(),
+        b"cfg"
+    );
+    assert_eq!(
+        consumer.restore(RestoreScope::Bulk, &ctx()),
+        SyncOutcome::Restored {
+            pulled: 1,
+            incomplete: 0
+        }
+    );
+    assert_eq!(
+        std::fs::read(consumer_data.join("attachments/a")).unwrap(),
+        b"attachment"
+    );
+    let _ = std::fs::remove_dir_all(&producer_root);
+    let _ = std::fs::remove_dir_all(&consumer_data);
+    let _ = std::fs::remove_dir_all(&consumer_state);
+}
+
+#[test]
+fn restore_refuses_symlinked_parent_and_preserves_directory_modes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let producer_root = scratch("symlink-producer");
+    let pl = layout(&producer_root);
+    let ps = settings_for(&pl);
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&pl.data_root().join("attachments/evil"), b"attacker");
+    let producer = engine(&ps, &store, &clock);
+    assert!(matches!(producer.push(&ctx()), SyncOutcome::Pushed { .. }));
+
+    let consumer_root = scratch("symlink-consumer");
+    let cl = layout(&consumer_root);
+    let cs = settings_for(&cl);
+    std::fs::create_dir_all(cl.control_dir()).unwrap();
+    std::fs::set_permissions(cl.control_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(cl.data_root()).unwrap();
+    std::fs::set_permissions(cl.data_root(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    symlink(cl.control_dir(), cl.data_root().join("attachments")).unwrap();
+
+    let consumer = engine(&cs, &store, &clock);
+    let outcome = consumer.restore(RestoreScope::Bulk, &ctx());
+    assert_eq!(
+        outcome,
+        SyncOutcome::Restored {
+            pulled: 0,
+            incomplete: 1
+        }
+    );
+    assert!(
+        !cl.control_dir().join("evil").exists(),
+        "restore escaped through the symlinked parent"
+    );
+    assert_eq!(
+        std::fs::metadata(cl.control_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "existing control directory mode must not be clobbered"
+    );
+    let _ = std::fs::remove_dir_all(&producer_root);
+    let _ = std::fs::remove_dir_all(&consumer_root);
+}
+
+#[test]
+fn restore_preserves_existing_directory_modes_under_data() {
+    use std::os::unix::fs::PermissionsExt;
+    let producer_root = scratch("modes-producer");
+    let pl = layout(&producer_root);
+    let ps = settings_for(&pl);
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&pl.data_root().join("attachments/a"), b"attachment");
+    let producer = engine(&ps, &store, &clock);
+    assert!(matches!(producer.push(&ctx()), SyncOutcome::Pushed { .. }));
+
+    let consumer_root = scratch("modes-consumer");
+    let cl = layout(&consumer_root);
+    let cs = settings_for(&cl);
+    std::fs::create_dir_all(cl.data_root().join("attachments")).unwrap();
+    std::fs::set_permissions(cl.data_root(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    std::fs::set_permissions(
+        cl.data_root().join("attachments"),
+        std::fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    let consumer = engine(&cs, &store, &clock);
+    assert_eq!(
+        consumer.restore(RestoreScope::Bulk, &ctx()),
+        SyncOutcome::Restored {
+            pulled: 1,
+            incomplete: 0
+        }
+    );
+    assert_eq!(
+        std::fs::metadata(cl.data_root())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o770
+    );
+    assert_eq!(
+        std::fs::metadata(cl.data_root().join("attachments"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    let _ = std::fs::remove_dir_all(&producer_root);
+    let _ = std::fs::remove_dir_all(&consumer_root);
+}
+
+struct AbortStore {
+    inner: MemoryObjectStore,
+    cancel: Cancel,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ObjectStore for AbortStore {
+    fn put_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_bytes(key, bytes, ctx)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        size: u64,
+        sha256: &vh_domain::content::ContentHash,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_file(key, path, size, sha256, ctx)
+    }
+    fn get_bytes(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<Vec<u8>>, vh_domain::ports::StoreError> {
+        self.inner.get_bytes(key, max, ctx)
+    }
+    fn get_to_file(
+        &self,
+        _key: &str,
+        _dst: &std::path::Path,
+        _expect: &vh_domain::ports::Expect,
+        _ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Err(vh_domain::ports::StoreError::Invalid("tampered".into()));
+        }
+        self.cancel.cancel();
+        Err(vh_domain::ports::StoreError::Aborted)
+    }
+    fn head(
+        &self,
+        key: &str,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::ObjectMeta>, vh_domain::ports::StoreError> {
+        self.inner.head(key, ctx)
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        ctx: &Ctx,
+    ) -> Result<Vec<vh_domain::ports::ListedObject>, vh_domain::ports::StoreError> {
+        self.inner.list(prefix, ctx)
+    }
+    fn delete(&self, key: &str, ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete(key, ctx)
+    }
+    fn delete_many(&self, keys: &[String], ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete_many(keys, ctx)
+    }
+}
+
+#[test]
+fn restore_abort_flushes_incomplete_markers_with_a_fresh_context() {
+    let producer_root = scratch("abort-markers-producer");
+    let pl = layout(&producer_root);
+    let ps = settings_for(&pl);
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&pl.data_root().join("attachments/a"), b"aaaa");
+    write(&pl.data_root().join("attachments/b"), b"bbbb");
+    let producer = engine(&ps, &store, &clock);
+    assert!(matches!(producer.push(&ctx()), SyncOutcome::Pushed { .. }));
+
+    let consumer_root = scratch("abort-markers-consumer");
+    let cl = layout(&consumer_root);
+    let cs = settings_for(&cl);
+    let cancel = Cancel::new();
+    let abort_store = AbortStore {
+        inner: MemoryObjectStore::default(),
+        cancel: cancel.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    // Copy manifest/tombstones/objects into the abort store.
+    for key in [
+        "team/manifest".to_string(),
+        format!(
+            "team/objects/{}",
+            vh_platform::hash::sha256_bytes(b"aaaa").unwrap()
+        ),
+        format!(
+            "team/objects/{}",
+            vh_platform::hash::sha256_bytes(b"bbbb").unwrap()
+        ),
+    ] {
+        if let Some(bytes) = store.get_bytes(&key, 1 << 20, &ctx()).unwrap() {
+            abort_store.inner.put_bytes(&key, &bytes, &ctx()).unwrap();
+        }
+    }
+    let consumer = SyncEngine::new(&cs, &abort_store, &clock).unwrap();
+    let outcome = consumer.restore(RestoreScope::Bulk, &Ctx::unbounded(cancel));
+    assert_eq!(outcome, SyncOutcome::Aborted);
+    let sidecars_dir = cl.sidecars_dir();
+    let mut found = false;
+    if let Ok(entries) = std::fs::read_dir(&sidecars_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("incomplete-") {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                if text.contains("vault/attachments/a") {
+                    found = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "incomplete marker for the earlier failed path must survive abort"
+    );
+    let _ = std::fs::remove_dir_all(&producer_root);
+    let _ = std::fs::remove_dir_all(&consumer_root);
+}

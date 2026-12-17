@@ -143,3 +143,33 @@ fn legacy_uid_mode_keys_are_unknown_configuration() {
         assert!(errs.iter().any(|e| e.key() == key), "{errs:?}");
     }
 }
+
+#[test]
+fn allowlists_use_exact_device_files_and_merge_baseline_env() {
+    let root = std::path::Path::new("/tmp/vh-services-dev");
+    let cfg = settings(root, &[]);
+    let progs = programs(root);
+    let spec = vaultwarden_spec(&cfg, &progs);
+    assert!(
+        spec.fs_allow
+            .iter()
+            .all(|rule| rule.path != std::path::Path::new("/dev")),
+        "broad /dev allow must be gone"
+    );
+    for dev in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
+        assert!(
+            spec.fs_allow
+                .iter()
+                .any(|rule| rule.path == std::path::Path::new(dev)
+                    && rule.access == FsAccess::ReadWrite),
+            "missing device allow {dev}"
+        );
+    }
+    let env: std::collections::BTreeMap<_, _> = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(env.get("TZ"), Some(&"UTC"));
+    assert_eq!(env.get("SIGNUPS_ALLOWED"), Some(&"true"));
+}

@@ -1,5 +1,6 @@
 //! Child process specifications and environment/allowlist grants.
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::Path;
 
 use vh_domain::config::{NodeStateMode, Settings};
@@ -57,8 +58,15 @@ impl Default for Programs {
 
 /// Baseline plumbing passed to external children; secrets stay in the supervisor.
 fn baseline_env() -> BTreeMap<String, String> {
+    baseline_env_from(std::env::vars_os())
+}
+
+fn baseline_env_from<I>(vars: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     let mut out = BTreeMap::new();
-    for (key, value) in std::env::vars_os() {
+    for (key, value) in vars {
         let Some(key) = key.to_str() else {
             continue;
         };
@@ -69,13 +77,22 @@ fn baseline_env() -> BTreeMap<String, String> {
     out
 }
 
+const DEVICE_ALLOW: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+];
+
 /// Shared runtime visibility plus the exact binary path; never `/` or state.
+/// Devices are an exact allowlist rather than the whole /dev tree.
 fn base_allowlist(program: &str) -> Vec<PathAllow> {
     let mut allow: Vec<PathAllow> = SYSTEM_READ
         .iter()
         .map(|path| PathAllow::read(*path))
         .collect();
-    allow.push(PathAllow::read_write("/dev"));
+    allow.extend(DEVICE_ALLOW.iter().map(|path| PathAllow::read_write(*path)));
     allow.push(PathAllow::read(program));
     allow
 }
@@ -203,10 +220,18 @@ pub fn vaultwarden_spec(settings: &Settings, programs: &Programs) -> ProcessSpec
     spec.fs_allow
         .push(PathAllow::read_write(settings.layout().data_root()));
     spec.fs_allow.push(PathAllow::read("/web-vault"));
-    let mut env: BTreeMap<String, String> = IMAGE_DEFAULTS
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
+    spec.env = vaultwarden_env(settings, baseline_env());
+    spec
+}
+
+fn vaultwarden_env(
+    settings: &Settings,
+    mut env: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    for (key, value) in IMAGE_DEFAULTS {
+        env.entry((*key).to_owned())
+            .or_insert_with(|| (*value).to_owned());
+    }
     for (key, value) in settings.vault_env() {
         env.insert(key.clone(), value.clone());
     }
@@ -220,6 +245,59 @@ pub fn vaultwarden_spec(settings: &Settings, programs: &Programs) -> ProcessSpec
     if !Path::new("/web-vault/index.html").exists() {
         env.insert("WEB_VAULT_ENABLED".into(), "false".into());
     }
-    spec.env = env;
-    spec
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vh_domain::config::resolve;
+    use vh_domain::paths::Layout;
+
+    #[test]
+    fn baseline_env_keeps_only_plumbing_and_merges_into_vault_env() {
+        let baseline = baseline_env_from(vec![
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://proxy.internal:3128"),
+            ),
+            (
+                OsString::from("SSL_CERT_FILE"),
+                OsString::from("/etc/ca.pem"),
+            ),
+            (OsString::from("TZ"), OsString::from("Europe/Berlin")),
+            (
+                OsString::from("SECRET_TOKEN"),
+                OsString::from("must-not-pass"),
+            ),
+        ]);
+        assert_eq!(
+            baseline.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://proxy.internal:3128")
+        );
+        assert_eq!(
+            baseline.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/ca.pem")
+        );
+        assert!(!baseline.contains_key("SECRET_TOKEN"));
+
+        let layout = Layout::new("/tmp/vh-env-test-data", "/tmp/vh-env-test-state");
+        let settings = resolve(&[], &[], layout).expect("settings");
+        let env = vaultwarden_env(&settings, baseline);
+        assert_eq!(
+            env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://proxy.internal:3128")
+        );
+        assert_eq!(
+            env.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/ca.pem")
+        );
+        assert_eq!(
+            env.get("TZ").map(String::as_str),
+            Some("Europe/Berlin"),
+            "baseline TZ must beat the image default"
+        );
+        assert_eq!(env.get("SIGNUPS_ALLOWED").map(String::as_str), Some("true"));
+        assert!(!env.contains_key("SECRET_TOKEN"));
+    }
 }

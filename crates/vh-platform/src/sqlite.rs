@@ -72,6 +72,12 @@ fn open_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+fn install_interrupt(conn: &mut Connection, ctx: &Ctx) -> Result<(), SqliteError> {
+    let ctx = ctx.clone();
+    conn.progress_handler(1000, Some(move || ctx.check().is_err()))
+        .map_err(SqliteError::Db)
+}
+
 /// True only when the database has no user tables; missing file is empty, but
 /// corrupt, unreadable, or symlinked paths are errors (never silently empty).
 pub fn is_empty(path: &Path) -> Result<bool, SqliteError> {
@@ -105,7 +111,8 @@ pub fn dump(db_path: &Path, dst_path: &Path, ctx: &Ctx) -> Result<(), SqliteErro
             "dump destination already exists",
         )));
     }
-    let conn = open_read_only(db_path)?;
+    let mut conn = open_read_only(db_path)?;
+    install_interrupt(&mut conn, ctx)?;
     let dst = dst_path.to_str().ok_or_else(|| {
         SqliteError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -116,7 +123,7 @@ pub fn dump(db_path: &Path, dst_path: &Path, ctx: &Ctx) -> Result<(), SqliteErro
     let dumped = conn.execute("VACUUM INTO ?1", [dst]);
     if let Err(e) = dumped {
         let _ = std::fs::remove_file(dst_path);
-        return Err(SqliteError::Db(e));
+        return Err(map_db_error(e));
     }
     if ctx.check().is_err() {
         let _ = std::fs::remove_file(dst_path);
@@ -145,10 +152,11 @@ pub fn import(staged: &Path, db_path: &Path, ctx: &Ctx) -> Result<(), ImportErro
         return Err(ImportError::Aborted);
     }
     match std::fs::symlink_metadata(staged) {
-        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => {}
+        Ok(meta) if meta.file_type().is_file() => return Err(ImportError::Invalid),
         _ => return Err(ImportError::Local),
     }
-    let check = verify_integrity(staged)?;
+    let check = verify_integrity(staged, ctx)?;
     if check != "ok" {
         return Err(ImportError::Invalid);
     }
@@ -170,7 +178,6 @@ pub fn import(staged: &Path, db_path: &Path, ctx: &Ctx) -> Result<(), ImportErro
     let result = publish_copy(staged, db_path, &temp, ctx);
     let _ = std::fs::remove_file(&temp);
     result?;
-    remove_live_siblings(db_path);
     let live = File::open(db_path).map_err(|_| ImportError::Local)?;
     live.sync_all().map_err(|_| ImportError::Local)?;
     File::open(parent)
@@ -180,15 +187,28 @@ pub fn import(staged: &Path, db_path: &Path, ctx: &Ctx) -> Result<(), ImportErro
     Ok(())
 }
 
-fn verify_integrity(staged: &Path) -> Result<String, ImportError> {
-    let conn = open_read_only(staged).map_err(|_| ImportError::Local)?;
+fn classify_sqlite_error(error: rusqlite::Error) -> ImportError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => ImportError::Invalid,
+        Some(ErrorCode::OperationInterrupted) => ImportError::Aborted,
+        _ => ImportError::Local,
+    }
+}
+
+fn map_db_error(error: rusqlite::Error) -> SqliteError {
+    if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) {
+        SqliteError::Aborted
+    } else {
+        SqliteError::Db(error)
+    }
+}
+
+fn verify_integrity(staged: &Path, ctx: &Ctx) -> Result<String, ImportError> {
+    let mut conn = open_read_only(staged).map_err(classify_sqlite_error)?;
+    install_interrupt(&mut conn, ctx).map_err(|_| ImportError::Local)?;
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
         Ok(value) => Ok(value),
-        Err(e) => match e.sqlite_error_code() {
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Err(ImportError::Invalid),
-            Some(ErrorCode::OperationInterrupted) => Err(ImportError::Aborted),
-            _ => Err(ImportError::Local),
-        },
+        Err(e) => Err(classify_sqlite_error(e)),
     }
 }
 
@@ -234,6 +254,7 @@ fn publish_copy(staged: &Path, db_path: &Path, temp: &Path, ctx: &Ctx) -> Result
         true => {}
         false => return Err(ImportError::Local),
     }
+    remove_live_siblings(db_path)?;
     match std::fs::remove_file(db_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -243,12 +264,12 @@ fn publish_copy(staged: &Path, db_path: &Path, temp: &Path, ctx: &Ctx) -> Result
     Ok(())
 }
 
-fn remove_live_siblings(db_path: &Path) {
+fn remove_live_siblings(db_path: &Path) -> Result<(), ImportError> {
     let Some(name) = db_path.file_name() else {
-        return;
+        return Err(ImportError::Local);
     };
     let Some(parent) = db_path.parent() else {
-        return;
+        return Err(ImportError::Local);
     };
     let mut prefixes: Vec<PathBuf> = Vec::with_capacity(3);
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -257,6 +278,35 @@ fn remove_live_siblings(db_path: &Path) {
         prefixes.push(parent.join(os));
     }
     for path in prefixes {
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ImportError::Local),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_handler_interrupts_a_cancelled_operation() {
+        let cancel = vh_domain::ctx::Cancel::new();
+        cancel.cancel();
+        let ctx = Ctx::unbounded(cancel);
+        let mut conn = Connection::open_in_memory().unwrap();
+        install_interrupt(&mut conn, &ctx).unwrap();
+        let err = conn
+            .execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT count(*) FROM cnt",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::OperationInterrupted)
+        );
     }
 }

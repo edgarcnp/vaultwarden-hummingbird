@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::ContentHash;
-use crate::sidecar::CodecError;
+use crate::sidecar::{CodecError, strict_lines};
 
 pub const BACKUP_MANIFEST_HEADER: &str = "vh-backup-v1";
 
@@ -112,8 +112,8 @@ impl BackupManifest {
         if input.len() > max_bytes {
             return Err(CodecError::new(0, "manifest exceeds byte cap"));
         }
-        let mut lines = input.lines();
-        match lines.next() {
+        let lines = strict_lines(input)?;
+        match lines.first().copied() {
             Some(first) if first == BACKUP_MANIFEST_HEADER => {}
             Some(_) => return Err(CodecError::new(1, "wrong backup manifest header")),
             None => return Err(CodecError::new(1, "missing backup manifest header")),
@@ -121,7 +121,7 @@ impl BackupManifest {
         let mut manifest = Self::default();
         let mut last_generation: Option<u64> = None;
         let mut ids = BTreeSet::new();
-        for (idx, line) in lines.enumerate() {
+        for (idx, line) in lines.iter().skip(1).enumerate() {
             let line_no = idx + 2;
             if line.is_empty() {
                 return Err(CodecError::new(line_no, "empty manifest line"));

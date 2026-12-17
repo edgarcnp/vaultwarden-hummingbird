@@ -234,7 +234,7 @@ impl BackupSettings {
 }
 
 /// Fully resolved, validated settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Settings {
     pub(crate) layout: Layout,
     pub(crate) gate_port: u16,
@@ -277,5 +277,25 @@ impl Settings {
 
     pub fn vault_env(&self) -> &[(String, String)] {
         &self.vault_env
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env: Vec<(&str, &str)> = self
+            .vault_env
+            .iter()
+            .map(|(key, _)| (key.as_str(), "[redacted]"))
+            .collect();
+        f.debug_struct("Settings")
+            .field("layout", &self.layout)
+            .field("gate_port", &self.gate_port)
+            .field("vault_port", &self.vault_port)
+            .field("tailscale", &self.tailscale)
+            .field("s3", &self.s3)
+            .field("sync_interval", &self.sync_interval)
+            .field("backup", &self.backup)
+            .field("vault_env", &redacted_env)
+            .finish()
     }
 }
