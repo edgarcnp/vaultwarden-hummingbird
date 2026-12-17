@@ -22,9 +22,8 @@ nix = { version = "0.32.0", default-features = false, features = ["signal", "use
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1.0"
 
 [profile.release]
 opt-level = 3

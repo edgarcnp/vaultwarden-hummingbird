@@ -391,6 +391,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf8-zero",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -456,7 +457,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
- "webpki-roots",
  "wh-domain",
 ]
 

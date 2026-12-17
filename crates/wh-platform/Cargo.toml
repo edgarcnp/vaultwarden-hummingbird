@@ -13,4 +13,3 @@ serde_json.workspace = true
 sha2.workspace = true
 ureq.workspace = true
 rustls.workspace = true
-webpki-roots.workspace = true
