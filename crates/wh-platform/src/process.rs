@@ -113,7 +113,7 @@ impl ChildProcess for SystemChild {
         self.pid
     }
 
-    fn wait(&mut self, timeout: Duration) -> WaitOutcome {
+    fn wait(&self, timeout: Duration) -> WaitOutcome {
         let (lock, cv) = &*self.status;
         let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(result) = slot.as_ref() {
@@ -138,7 +138,7 @@ impl ChildProcess for SystemChild {
         }
     }
 
-    fn signal(&mut self, signal: Signal) -> Result<(), String> {
+    fn signal(&self, signal: Signal) -> Result<(), String> {
         let signum = match signal {
             Signal::Term => libc::SIGTERM,
             Signal::Kill => libc::SIGKILL,

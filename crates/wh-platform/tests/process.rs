@@ -19,7 +19,7 @@ fn spec(program: &str, args: &[&str]) -> ProcessSpec {
 #[test]
 fn spawn_waits_and_reports_exit_code() {
     let host = SystemProcessHost;
-    let mut child = host
+    let child = host
         .spawn(&spec("/bin/sh", &["-c", "exit 7"]))
         .expect("spawn");
     match child.wait(Duration::from_secs(5)) {
@@ -40,7 +40,7 @@ fn spawn_waits_and_reports_exit_code() {
 #[test]
 fn wait_times_out_while_child_is_still_running() {
     let host = SystemProcessHost;
-    let mut child = host
+    let child = host
         .spawn(&spec("/bin/sh", &["-c", "sleep 30"]))
         .expect("spawn");
     assert_eq!(child.wait(Duration::from_millis(50)), WaitOutcome::TimedOut);
@@ -54,7 +54,7 @@ fn wait_times_out_while_child_is_still_running() {
 #[test]
 fn signal_terminates_the_child_process_group() {
     let host = SystemProcessHost;
-    let mut child = host
+    let child = host
         .spawn(&spec("/bin/sh", &["-c", "sleep 30 & wait"]))
         .expect("spawn");
     assert!(matches!(
@@ -85,7 +85,7 @@ fn spawn_clears_inherited_env_and_grants_only_spec_env() {
     ));
     let _ = std::fs::remove_file(&out_path);
     s.stdout_path = Some(out_path.clone());
-    let mut child = host.spawn(&s).expect("spawn");
+    let child = host.spawn(&s).expect("spawn");
     assert!(matches!(
         child.wait(Duration::from_secs(5)),
         WaitOutcome::Exited(status) if status.success()
@@ -106,7 +106,7 @@ fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
     let _ = std::fs::remove_file(&out_path);
     let mut s = spec("/bin/sh", &["-c", "grep NoNewPrivs /proc/self/status"]);
     s.stdout_path = Some(out_path.clone());
-    let mut child = host.spawn(&s).expect("spawn");
+    let child = host.spawn(&s).expect("spawn");
     assert!(matches!(
         child.wait(Duration::from_secs(5)),
         WaitOutcome::Exited(status) if status.success()
@@ -116,7 +116,7 @@ fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
     let _ = std::fs::remove_file(&out_path);
 
     // Signals blocked by the supervisor must be unblocked in children.
-    let mut child = host
+    let child = host
         .spawn(&spec("/bin/sh", &["-c", "kill -TERM $$; sleep 5"]))
         .expect("spawn");
     match child.wait(Duration::from_secs(5)) {

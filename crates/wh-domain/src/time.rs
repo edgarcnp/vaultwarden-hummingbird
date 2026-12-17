@@ -38,6 +38,6 @@ impl fmt::Display for Timestamp {
 
 /// Wall-clock port. Implementations must only report wall time here;
 /// elapsed durations use a monotonic instant instead.
-pub trait Clock {
+pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
 }

@@ -42,12 +42,12 @@ pub enum WaitOutcome {
     Failed(String),
 }
 
-pub trait ChildProcess: Send {
+pub trait ChildProcess: Send + Sync {
     fn pid(&self) -> u32;
     /// Wait up to timeout; an exited verdict is cached and returned again.
-    fn wait(&mut self, timeout: Duration) -> WaitOutcome;
+    fn wait(&self, timeout: Duration) -> WaitOutcome;
     /// Signal the child's process group.
-    fn signal(&mut self, signal: Signal) -> Result<(), String>;
+    fn signal(&self, signal: Signal) -> Result<(), String>;
 }
 
 pub trait ProcessHost: Send + Sync {
