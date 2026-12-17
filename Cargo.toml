@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wh-domain",
+    "crates/wh-platform",
+    "crates/wh-app",
+    "crates/wh-supervisor",
+]
+exclude = ["supervisor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+wh-domain = { path = "crates/wh-domain" }
+wh-platform = { path = "crates/wh-platform" }
+wh-app = { path = "crates/wh-app" }
+nix = { version = "0.32.0", default-features = false, features = ["signal", "user", "dir", "poll"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
