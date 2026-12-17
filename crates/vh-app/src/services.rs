@@ -1,14 +1,19 @@
-//! Child process specifications and environment/credential grants.
+//! Child process specifications and environment/allowlist grants.
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use vh_domain::config::{NodeStateMode, Settings};
-use vh_domain::process::ProcessSpec;
+use vh_domain::process::{PathAllow, ProcessSpec};
 
-pub const TAILSCALED_UID: u32 = 65531;
-pub const TAILSCALE_GID: u32 = 65531;
-pub const VAULT_UID: u32 = 65533;
-pub const VAULT_GID: u32 = 65532;
+const SYSTEM_READ: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/proc/self",
+];
 
 const BASELINE_ENV: &[&str] = &[
     "HTTP_PROXY",
@@ -64,49 +69,36 @@ fn baseline_env() -> BTreeMap<String, String> {
     out
 }
 
-#[derive(Clone, Copy)]
-struct ChildCredential {
-    uid: u32,
-    gid: u32,
-    groups: &'static [u32],
+/// Shared runtime visibility plus the exact binary path; never `/` or state.
+fn base_allowlist(program: &str) -> Vec<PathAllow> {
+    let mut allow: Vec<PathAllow> = SYSTEM_READ
+        .iter()
+        .map(|path| PathAllow::read(*path))
+        .collect();
+    allow.push(PathAllow::read_write("/dev"));
+    allow.push(PathAllow::read(program));
+    allow
 }
 
-const TAILSCALE_CREDENTIAL: ChildCredential = ChildCredential {
-    uid: TAILSCALED_UID,
-    gid: TAILSCALE_GID,
-    groups: &[TAILSCALE_GID],
-};
-
-const VAULT_CREDENTIAL: ChildCredential = ChildCredential {
-    uid: VAULT_UID,
-    gid: VAULT_GID,
-    groups: &[],
-};
-
-fn credentials(settings: &Settings, base: ChildCredential) -> (Option<u32>, Option<u32>, Vec<u32>) {
-    if settings.single_uid() {
-        (None, None, Vec::new())
-    } else {
-        (Some(base.uid), Some(base.gid), base.groups.to_vec())
-    }
-}
-
-fn base_spec(program: &str, settings: &Settings, base: ChildCredential) -> ProcessSpec {
-    let (uid, gid, groups) = credentials(settings, base);
+fn base_spec(program: &str) -> ProcessSpec {
     ProcessSpec {
         program: program.to_owned(),
         args: Vec::new(),
         env: baseline_env(),
-        uid,
-        gid,
-        groups,
+        fs_allow: base_allowlist(program),
         stdout_path: None,
     }
 }
 
+fn with_node_access(mut spec: ProcessSpec, settings: &Settings) -> ProcessSpec {
+    spec.fs_allow
+        .push(PathAllow::read_write(settings.layout().node_dir()));
+    spec
+}
+
 pub fn tailscaled_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
     let layout = settings.layout();
-    let mut spec = base_spec(&programs.tailscaled, settings, TAILSCALE_CREDENTIAL);
+    let mut spec = with_node_access(base_spec(&programs.tailscaled), settings);
     let state = match settings.tailscale().state() {
         NodeStateMode::File => layout.node_state_file().to_string_lossy().into_owned(),
         NodeStateMode::Memory => "mem:".to_owned(),
@@ -118,10 +110,8 @@ pub fn tailscaled_spec(settings: &Settings, programs: &Programs) -> ProcessSpec 
         layout.node_socket().to_string_lossy().into_owned(),
         "--statedir".into(),
         layout.node_dir().to_string_lossy().into_owned(),
+        "--tun=userspace-networking".into(),
     ];
-    if settings.tailscale().userspace() {
-        spec.args.push("--tun=userspace-networking".into());
-    }
     spec
 }
 
@@ -130,7 +120,7 @@ pub fn tailscale_up_spec(
     programs: &Programs,
     authkey_path: Option<&Path>,
 ) -> ProcessSpec {
-    let mut spec = base_spec(&programs.tailscale, settings, TAILSCALE_CREDENTIAL);
+    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -138,6 +128,7 @@ pub fn tailscale_up_spec(
         .into_owned();
     spec.args = vec!["--socket".into(), socket, "up".into()];
     if let Some(path) = authkey_path {
+        spec.fs_allow.push(PathAllow::read(path));
         spec.args
             .push(format!("--auth-key=file:{}", path.to_string_lossy()));
     }
@@ -151,7 +142,7 @@ pub fn tailscale_up_spec(
 
 pub fn tailscale_serve_clear_spec(settings: &Settings, programs: &Programs) -> Option<ProcessSpec> {
     let service = settings.tailscale().service()?;
-    let mut spec = base_spec(&programs.tailscale, settings, TAILSCALE_CREDENTIAL);
+    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -168,7 +159,7 @@ pub fn tailscale_serve_clear_spec(settings: &Settings, programs: &Programs) -> O
 }
 
 pub fn tailscale_serve_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
-    let mut spec = base_spec(&programs.tailscale, settings, TAILSCALE_CREDENTIAL);
+    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -190,7 +181,7 @@ pub fn tailscale_serve_status_spec(
     programs: &Programs,
     stdout_path: std::path::PathBuf,
 ) -> ProcessSpec {
-    let mut spec = base_spec(&programs.tailscale, settings, TAILSCALE_CREDENTIAL);
+    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -208,7 +199,10 @@ pub fn tailscale_serve_status_spec(
 }
 
 pub fn vaultwarden_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
-    let mut spec = base_spec(&programs.vaultwarden, settings, VAULT_CREDENTIAL);
+    let mut spec = base_spec(&programs.vaultwarden);
+    spec.fs_allow
+        .push(PathAllow::read_write(settings.layout().data_root()));
+    spec.fs_allow.push(PathAllow::read("/web-vault"));
     let mut env: BTreeMap<String, String> = IMAGE_DEFAULTS
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

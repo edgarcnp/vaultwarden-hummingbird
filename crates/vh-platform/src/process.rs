@@ -1,5 +1,6 @@
 //! Linux process host: process-group children, explicit env, no_new_privs,
-//! credential drop, and timeout/cached waits backed by a watcher thread.
+//! per-child Landlock filesystem allowlists, and timeout/cached waits backed
+//! by a watcher thread.
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -39,13 +40,17 @@ impl ProcessHost for SystemProcessHost {
                 .map_err(|e| format!("cannot open stdout capture: {e}"))?;
             command.stdout(Stdio::from(file));
         }
-        let pre = spec.clone();
+        let ruleset = crate::landlock::prepare(&spec.fs_allow)
+            .map_err(|e| format!("cannot enforce filesystem allowlist: {e}"))?;
+        let ruleset_fd = ruleset.fd();
+        let proc_self_access = ruleset.proc_self_access();
         unsafe {
-            command.pre_exec(move || pre_exec_setup(&pre));
+            command.pre_exec(move || pre_exec_setup(ruleset_fd, proc_self_access));
         }
         let mut child = command
             .spawn()
             .map_err(|e| format!("cannot spawn process: {e}"))?;
+        drop(ruleset);
         let pid = child.id();
         let shared: SharedStatus = Arc::new((Mutex::new(None), Condvar::new()));
         let watcher_shared = Arc::clone(&shared);
@@ -72,7 +77,7 @@ impl ProcessHost for SystemProcessHost {
     }
 }
 
-fn pre_exec_setup(spec: &ProcessSpec) -> std::io::Result<()> {
+fn pre_exec_setup(ruleset_fd: i32, proc_self_access: u64) -> std::io::Result<()> {
     if unsafe { libc::setpgid(0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -89,23 +94,7 @@ fn pre_exec_setup(spec: &ProcessSpec) -> std::io::Result<()> {
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if !spec.groups.is_empty() {
-        let groups: Vec<libc::gid_t> = spec.groups.iter().copied().collect();
-        if unsafe { libc::setgroups(groups.len(), groups.as_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    if let Some(gid) = spec.gid
-        && unsafe { libc::setgid(gid) } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    if let Some(uid) = spec.uid
-        && unsafe { libc::setuid(uid) } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    unsafe { crate::landlock::restrict_in_child(ruleset_fd, proc_self_access) }
 }
 
 impl ChildProcess for SystemChild {

@@ -112,7 +112,6 @@ pub struct TailscaleSettings {
     pub(crate) hostname: String,
     pub(crate) serve: bool,
     pub(crate) service: Option<String>,
-    pub(crate) userspace: bool,
     pub(crate) state: NodeStateMode,
 }
 
@@ -131,10 +130,6 @@ impl TailscaleSettings {
 
     pub fn service(&self) -> Option<&str> {
         self.service.as_deref()
-    }
-
-    pub fn userspace(&self) -> bool {
-        self.userspace
     }
 
     pub fn state(&self) -> NodeStateMode {
@@ -244,7 +239,6 @@ pub struct Settings {
     pub(crate) layout: Layout,
     pub(crate) gate_port: u16,
     pub(crate) vault_port: u16,
-    pub(crate) single_uid: bool,
     pub(crate) tailscale: TailscaleSettings,
     pub(crate) s3: Option<S3Settings>,
     pub(crate) sync_interval: Option<Duration>,
@@ -263,10 +257,6 @@ impl Settings {
 
     pub fn vault_port(&self) -> u16 {
         self.vault_port
-    }
-
-    pub fn single_uid(&self) -> bool {
-        self.single_uid
     }
 
     pub fn tailscale(&self) -> &TailscaleSettings {

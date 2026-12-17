@@ -8,7 +8,7 @@ use super::model::{
     BackupSettings, ConfigError, NodeStateMode, S3Settings, SecretString, Settings, Sources,
     TailscaleSettings,
 };
-use super::schema::{Kind, PROCESS_ONLY_KEYS, S3_KEYS, schema_def};
+use super::schema::{Kind, S3_KEYS, schema_def};
 use super::validate::*;
 use super::vault_env::resolve_vault_env;
 
@@ -33,13 +33,6 @@ pub fn resolve(
     }
     let mut file = BTreeMap::new();
     for (k, v) in file_pairs {
-        if PROCESS_ONLY_KEYS.contains(&k.as_str()) {
-            errors.push(ConfigError::new(
-                k,
-                "may only be set in the process environment",
-            ));
-            continue;
-        }
         if k.starts_with("VH_") {
             if schema_def(k).is_none() {
                 errors.push(ConfigError::new(k, "unknown supervisor key"));
@@ -77,15 +70,6 @@ pub fn resolve(
         errors.push(ConfigError::new(
             "VH_VAULT_PORT",
             "must differ from VH_GATE_PORT",
-        ));
-    }
-
-    let single_uid = parse_bool(&src, "VH_SINGLE_UID", &mut errors).unwrap_or(false);
-    let userspace = parse_bool(&src, "VH_TAILSCALE_USERSPACE", &mut errors).unwrap_or(true);
-    if single_uid && !userspace {
-        errors.push(ConfigError::new(
-            "VH_SINGLE_UID",
-            "requires VH_TAILSCALE_USERSPACE=true",
         ));
     }
 
@@ -188,13 +172,11 @@ pub fn resolve(
         layout: layout.clone(),
         gate_port,
         vault_port,
-        single_uid,
         tailscale: TailscaleSettings {
             authkey,
             hostname,
             serve,
             service,
-            userspace,
             state,
         },
         s3,

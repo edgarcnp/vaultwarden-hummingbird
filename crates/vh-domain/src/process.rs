@@ -3,14 +3,40 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathAllow {
+    pub path: PathBuf,
+    pub access: FsAccess,
+}
+
+impl PathAllow {
+    pub fn read(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            access: FsAccess::ReadOnly,
+        }
+    }
+
+    pub fn read_write(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            access: FsAccess::ReadWrite,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessSpec {
     pub program: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub uid: Option<u32>,
-    pub gid: Option<u32>,
-    pub groups: Vec<u32>,
+    pub fs_allow: Vec<PathAllow>,
     pub stdout_path: Option<PathBuf>,
 }
 

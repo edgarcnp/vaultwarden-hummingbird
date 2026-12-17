@@ -45,9 +45,7 @@ The env file is strict:
 - `KEY=VALUE` lines, full-line `#` comments only, no variable expansion,
   no quoting semantics, and no inline comments;
 - duplicate keys, control characters, invalid identifiers, unknown
-  namespaces, and unknown `VH_*` keys refuse boot;
-- `VH_SINGLE_UID` is process-environment only; putting it in the file
-  refuses boot.
+  namespaces, and unknown `VH_*` keys refuse boot.
 
 Empty `VH_*` values count as unset, so the file/default applies. Empty
 `VAULTWARDEN_*` values remove the variable from the inherited file value
@@ -59,13 +57,14 @@ when overridden by the process environment.
 | --- | --- | --- |
 | `VH_GATE_PORT` | `8080` | Public health-gate port, 1-65535. |
 | `VH_VAULT_PORT` | gate port + 1 | Loopback vault port; must differ from gate port. |
-| `VH_SINGLE_UID` | `false` | Process env only; requires userspace mode; runs children without dropping uid/gid. |
 | `VH_TAILSCALE_AUTHKEY` | none | Secret auth key for first join. |
 | `VH_TAILSCALE_HOSTNAME` | `vaultwarden-hummingbird` | DNS label. |
 | `VH_TAILSCALE_SERVE` | `true` | Publish the vault through `tailscale serve`. |
 | `VH_TAILSCALE_SERVICE` | none | Optional `svc:<name>`; otherwise `serve --bg`. |
 | `VH_TAILSCALE_STATE` | `file` | `file` or `memory`. `memory` passes `mem:` to tailscaled. |
-| `VH_TAILSCALE_USERSPACE` | `true` | Adds `--tun=userspace-networking` when true. |
+
+Tailscale always runs with `--tun=userspace-networking`; there is no
+multi-uid or TUN mode.
 
 Boot requires an identity source: a readable local identity file with a
 non-empty `_machinekey` when state mode is `file`, a
@@ -273,20 +272,18 @@ once; run `vh-supervisor --healthcheck` and verify logs.
 
 ## Production assumptions and known gaps
 
-- The Containerfile defaults to `VH_SINGLE_UID=true` for
-  capability-free runtimes such as Render: supervisor and both children run
-  as 65532 with `/data` `0770`, `/state` `0710`, and `/state/node` and
-  `/state/control` `0700`. File permissions alone do not isolate the vault
-  from `/state/control/env` or node state in this mode; per-process
-  visibility allowlists (such as Landlock restrictions applied in child
-  `pre_exec`) are not implemented yet, so single-uid relies on the platform
-  boundary until then.
-- Multi-uid mode drops children to constants `65531:65531` (tailscaled) and
-  `65533:65532` (Vaultwarden) and expects the container runtime to grant
-  `SETUID`, `SETGID`, and `KILL` (plus whatever is needed to read
-  supervisor-owned state for sync). The new layout preparation only sets
-  modes; it does not chown directories or join supplementary groups, so
-  multi-uid production packaging and real-process verification remain open.
+- The supervisor is single-uid by design: supervisor and both children run
+  as the container uid (65532 in the image) with `/data` `0770`, `/state`
+  `0710`, and `/state/node` and `/state/control` `0700`. Same-uid file
+  permissions do not isolate processes, so each child gets an explicit
+  filesystem allowlist enforced by Landlock in `pre_exec`; spawn fails closed
+  when Landlock is unavailable. Both children get the shared runtime paths
+  read-only plus `/dev` read-write and their exact program file.
+  Vaultwarden additionally sees only `/data` (read-write) and `/web-vault`
+  (read-only); tailscaled sees only `/state/node` (read-write), and
+  `tailscale up` additionally sees only its exact staged authkey file. Neither
+  child can see `/state/control` or the other's writable paths. `/proc` is
+  not allowed as a directory; children may read only their own `/proc/self`.
 - S3 object uploads are whole-request streaming (no multipart uploads), and
   delete-many is sequential. Network calls are bounded by connect/body
   timeouts; cancellation is checked around requests and while streaming, not

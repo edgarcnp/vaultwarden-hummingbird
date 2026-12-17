@@ -70,8 +70,9 @@ fn schema_is_unique_sorted_and_complete_shape() {
             def.name
         );
     }
-    assert!(SCHEMA.iter().any(|k| k.name == "VH_SINGLE_UID"));
     assert!(SCHEMA.iter().any(|k| k.name == "VH_S3_ENDPOINT"));
+    assert!(!SCHEMA.iter().any(|k| k.name == "VH_SINGLE_UID"));
+    assert!(!SCHEMA.iter().any(|k| k.name == "VH_TAILSCALE_USERSPACE"));
 }
 
 #[test]
@@ -116,13 +117,11 @@ fn defaults_apply_when_nothing_is_configured() {
     assert_eq!(s.layout(), &layout());
     assert_eq!(s.gate_port(), 8080);
     assert_eq!(s.vault_port(), 8081);
-    assert!(!s.single_uid());
     let ts = s.tailscale();
     assert!(ts.authkey().is_none());
     assert_eq!(ts.hostname(), "vaultwarden-hummingbird");
     assert!(ts.serve());
     assert!(ts.service().is_none());
-    assert!(ts.userspace());
     assert_eq!(ts.state(), NodeStateMode::File);
     assert!(s.s3().is_none());
     assert!(s.sync_interval().is_none());
@@ -244,22 +243,13 @@ fn tailscale_settings_validate_names_and_values() {
 }
 
 #[test]
-fn single_uid_is_env_only_and_requires_userspace() {
-    let s = ok(&[("VH_SINGLE_UID", "true")], &[]);
-    assert!(s.single_uid());
-    let e = errs(&[], &[("VH_SINGLE_UID", "true")]);
-    assert!(e.iter().any(|x| x.key() == "VH_SINGLE_UID"));
-    let e = errs(
-        &[
-            ("VH_SINGLE_UID", "true"),
-            ("VH_TAILSCALE_USERSPACE", "false"),
-        ],
-        &[],
-    );
-    assert!(
-        e.iter()
-            .any(|x| x.key() == "VH_SINGLE_UID" || x.key() == "VH_TAILSCALE_USERSPACE")
-    );
+fn removed_uid_mode_keys_are_rejected() {
+    for key in ["VH_SINGLE_UID", "VH_TAILSCALE_USERSPACE"] {
+        let e = errs(&[(key, "true")], &[]);
+        assert!(e.iter().any(|x| x.key() == key), "{key} accepted in env");
+        let e = errs(&[], &[(key, "true")]);
+        assert!(e.iter().any(|x| x.key() == key), "{key} accepted in file");
+    }
 }
 
 #[test]

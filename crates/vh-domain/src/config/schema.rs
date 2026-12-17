@@ -146,13 +146,6 @@ pub const SCHEMA: &[KeyDef] = &[
         summary: "Seconds between state-sync pushes; 0 disables periodic pushes.",
     },
     KeyDef {
-        name: "VH_SINGLE_UID",
-        kind: Kind::Bool,
-        default: Some("false"),
-        secret: false,
-        summary: "Run children as the supervisor uid/gid; process env only.",
-    },
-    KeyDef {
         name: "VH_TAILSCALE_AUTHKEY",
         kind: Kind::Text,
         default: None,
@@ -188,13 +181,6 @@ pub const SCHEMA: &[KeyDef] = &[
         summary: "Node identity persistence mode.",
     },
     KeyDef {
-        name: "VH_TAILSCALE_USERSPACE",
-        kind: Kind::Bool,
-        default: Some("true"),
-        secret: false,
-        summary: "Use userspace networking rather than TUN.",
-    },
-    KeyDef {
         name: "VH_VAULT_PORT",
         kind: Kind::Port,
         default: None,
@@ -202,9 +188,6 @@ pub const SCHEMA: &[KeyDef] = &[
         summary: "Loopback Vaultwarden port; defaults to gate port + 1.",
     },
 ];
-
-/// Keys that may only be set in the process environment, never the env file.
-pub(crate) const PROCESS_ONLY_KEYS: &[&str] = &["VH_SINGLE_UID"];
 
 /// Keys that activate S3 configuration when present and non-empty.
 pub(crate) const S3_KEYS: &[&str] = &[

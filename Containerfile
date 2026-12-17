@@ -171,13 +171,13 @@ COPY --from=fetch --chown=65532:65532 /data /data
 # DATA_FOLDER, ROCKET_ADDRESS/PORT, WEB_VAULT_FOLDER/ENABLED, ORG/USER
 # attachment limits, ORG_CREATION_USERS, SIGNUPS_ALLOWED, ENABLE_DB_WAL,
 # and TZ. It reads only VH_* and VAULTWARDEN_* from the process
-# environment. The image defaults to single-uid mode so it runs without
-# capabilities (including on Render): supervisor and both children share
-# uid/gid 65532, and the operator can override VH_SINGLE_UID at runtime.
+# environment. The supervisor is single-uid by design so the image runs
+# without capabilities (including on Render): supervisor and both children
+# share uid/gid 65532, and per-child Landlock allowlists isolate processes
+# from /state/control and each other.
 # Keep TZ=UTC as the baseline value for child processes.
 
-ENV TZ=UTC \
-    VH_SINGLE_UID=true
+ENV TZ=UTC
 
 # HARDENING — the base runtime ships a shell, the openssl CLI, and a
 # coreutils set, but the supervisor and both children only ever exec their
@@ -186,13 +186,14 @@ ENV TZ=UTC \
 # the shell itself). The base image runs as 65532, so escalate only for
 # this build step; USER 65532:65532 below restores the runtime identity.
 #
-# VOLUME LAYOUT — single-uid default: /data is the vault's writable volume
-# (0770), /state is the supervisor's control root (0710), and /state/node
-# holds tailscaled state/certs/socket while /state/control holds the fixed
-# env file, sidecars, and staging. All are owned by 65532:65532; the
-# supervisor creates the lower directories with their fixed modes at boot.
-# Single-uid means file permissions alone do not isolate the vault from
-# /state/control; per-process allowlist isolation is a separate follow-up.
+# VOLUME LAYOUT — single-uid by design: /data is the vault's writable
+# volume (0770), /state is the supervisor's control root (0710), and
+# /state/node holds tailscaled state/certs/socket while /state/control holds
+# the fixed env file, sidecars, and staging. All are owned by 65532:65532;
+# the supervisor creates the lower directories with their fixed modes at
+# boot. Same-uid file permissions do not isolate the vault from
+# /state/control, so the supervisor enforces per-child Landlock filesystem
+# allowlists before exec and fails closed if Landlock is unavailable.
 USER 0
 RUN mkdir -p /state/node /state/control \
  && chown 65532:65532 /data /state /state/node /state/control \

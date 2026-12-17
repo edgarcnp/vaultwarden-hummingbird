@@ -7,7 +7,7 @@ pub mod gate;
 mod identity;
 pub mod maintenance;
 pub mod scan;
-mod services;
+pub mod services;
 mod sidecar_io;
 pub mod supervise;
 mod supervise_support;

@@ -269,7 +269,6 @@ fn free_port() -> u16 {
 fn base_pairs(gate: u16, vault: u16, serve: bool) -> Vec<(String, String)> {
     vec![
         ("VH_TAILSCALE_AUTHKEY".to_string(), "tskey-test".to_string()),
-        ("VH_SINGLE_UID".to_string(), "true".to_string()),
         ("VH_GATE_PORT".to_string(), gate.to_string()),
         ("VH_VAULT_PORT".to_string(), vault.to_string()),
         ("VH_TAILSCALE_SERVE".to_string(), serve.to_string()),
@@ -330,10 +329,7 @@ fn boots_services_and_stops_gracefully() {
     assert!(tsd.args.iter().any(|a| a == "--tun=userspace-networking"));
     assert!(tsd.args.iter().any(|a| a == "--socket"));
     assert!(tsd.args.iter().any(|a| a.ends_with("tailscaled.state")));
-    assert!(
-        tsd.uid.is_none() && tsd.gid.is_none(),
-        "single-uid keeps identity"
-    );
+    assert!(!tsd.fs_allow.is_empty(), "tailscaled needs an allowlist");
 
     let cli = host.specs_for("tailscale");
     let up = cli
@@ -364,7 +360,7 @@ fn boots_services_and_stops_gracefully() {
     );
     assert_eq!(env.get("SIGNUPS_ALLOWED").map(String::as_str), Some("true"));
     assert_eq!(env.get("DOMAIN").map(String::as_str), Some("vault.example"));
-    assert!(vault_spec.uid.is_none() && vault_spec.gid.is_none());
+    assert!(!vault_spec.fs_allow.is_empty(), "vault needs an allowlist");
 
     // Auth key was staged only for the bounded CLI run.
     let staged: Vec<_> = std::fs::read_dir(l.staging_dir())

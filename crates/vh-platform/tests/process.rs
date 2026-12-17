@@ -1,18 +1,63 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use vh_domain::process::{ProcessHost, ProcessSpec, Signal, WaitOutcome};
+use vh_domain::process::{PathAllow, ProcessHost, ProcessSpec, Signal, WaitOutcome};
 use vh_platform::process::SystemProcessHost;
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn base_allow() -> Vec<PathAllow> {
+    vec![
+        PathAllow::read("/usr"),
+        PathAllow::read("/bin"),
+        PathAllow::read("/sbin"),
+        PathAllow::read("/lib"),
+        PathAllow::read("/lib64"),
+        PathAllow::read("/etc"),
+        PathAllow::read("/proc/self"),
+        PathAllow::read_write("/dev"),
+    ]
+}
 
 fn spec(program: &str, args: &[&str]) -> ProcessSpec {
     ProcessSpec {
         program: program.to_string(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env: BTreeMap::new(),
-        uid: None,
-        gid: None,
-        groups: Vec::new(),
+        fs_allow: base_allow(),
         stdout_path: None,
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "vh-proc-{}-{}-{}",
+        name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run_cat(allow: Vec<PathAllow>, path: &Path) -> WaitOutcome {
+    let host = SystemProcessHost;
+    let mut s = spec(
+        "/bin/sh",
+        &["-c", "cat \"$1\" 2>/dev/null", "sh", path.to_str().unwrap()],
+    );
+    s.fs_allow = allow;
+    let child = host.spawn(&s).expect("spawn");
+    child.wait(Duration::from_secs(5))
+}
+
+fn exited(status: WaitOutcome) -> vh_domain::process::ExitStatus {
+    match status {
+        WaitOutcome::Exited(status) => status,
+        other => panic!("unexpected {other:?}"),
     }
 }
 
@@ -30,7 +75,6 @@ fn spawn_waits_and_reports_exit_code() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // Repeated wait returns the cached verdict.
     assert!(matches!(
         child.wait(Duration::from_millis(10)),
         WaitOutcome::Exited(_)
@@ -65,7 +109,7 @@ fn signal_terminates_the_child_process_group() {
     match child.wait(Duration::from_secs(5)) {
         WaitOutcome::Exited(status) => {
             assert!(
-                status.success() == false,
+                !status.success(),
                 "terminated child must not report success"
             );
         }
@@ -131,4 +175,108 @@ fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
 fn missing_program_is_reported_as_spawn_error() {
     let host = SystemProcessHost;
     assert!(host.spawn(&spec("/nonexistent/program", &[])).is_err());
+}
+
+#[test]
+fn allowlist_denies_proc_entries_outside_self() {
+    let parent = std::process::id().to_string();
+    let host = SystemProcessHost;
+    let s = spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "cat \"/proc/$1/environ\" >/dev/null 2>&1",
+            "sh",
+            &parent,
+        ],
+    );
+    let status = exited(host.spawn(&s).expect("spawn").wait(Duration::from_secs(5)));
+    assert!(
+        !status.success(),
+        "child must not read another process's /proc entry"
+    );
+}
+
+#[test]
+fn allowlist_permits_reads_only_under_allowed_roots() {
+    let root = scratch("allow-list");
+    let allowed = root.join("allowed");
+    let denied = root.join("denied");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&denied).unwrap();
+    let ok = allowed.join("ok.txt");
+    let secret = denied.join("secret.txt");
+    std::fs::write(&ok, "ok").unwrap();
+    std::fs::write(&secret, "secret").unwrap();
+    let link = allowed.join("link");
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+    let mut allow = base_allow();
+    allow.push(PathAllow::read(&allowed));
+    assert!(
+        exited(run_cat(allow.clone(), &ok)).success(),
+        "allowed file"
+    );
+    assert!(
+        !exited(run_cat(allow.clone(), &secret)).success(),
+        "denied sibling directory"
+    );
+    assert!(
+        !exited(run_cat(allow, &link)).success(),
+        "symlink escape to denied target"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_allowlist_rule_grants_only_that_file() {
+    let root = scratch("allow-file");
+    let allowed = root.join("allowed");
+    std::fs::create_dir_all(&allowed).unwrap();
+    let ok = allowed.join("ok.txt");
+    let sibling = allowed.join("sibling.txt");
+    std::fs::write(&ok, "ok").unwrap();
+    std::fs::write(&sibling, "sibling").unwrap();
+
+    let mut allow = base_allow();
+    allow.push(PathAllow::read(&ok));
+    assert!(
+        exited(run_cat(allow.clone(), &ok)).success(),
+        "allowed file"
+    );
+    assert!(
+        !exited(run_cat(allow, &sibling)).success(),
+        "sibling file must stay denied"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_allowlist_allows_creation_only_in_writable_roots() {
+    let root = scratch("allow-write");
+    let writable = root.join("writable");
+    let denied = root.join("denied");
+    std::fs::create_dir_all(&writable).unwrap();
+    std::fs::create_dir_all(&denied).unwrap();
+    let host = SystemProcessHost;
+    let script = "if printf x > \"$1/out\" 2>/dev/null; then exit 0; else exit 3; fi";
+
+    let mut allow = base_allow();
+    allow.push(PathAllow::read_write(&writable));
+    let mut s = spec("/bin/sh", &["-c", script, "sh", writable.to_str().unwrap()]);
+    s.fs_allow = allow.clone();
+    let child = host.spawn(&s).expect("spawn");
+    assert!(exited(child.wait(Duration::from_secs(5))).success());
+    assert_eq!(std::fs::read(writable.join("out")).unwrap(), b"x");
+
+    let mut s = spec("/bin/sh", &["-c", script, "sh", denied.to_str().unwrap()]);
+    s.fs_allow = allow;
+    let child = host.spawn(&s).expect("spawn");
+    assert_eq!(
+        exited(child.wait(Duration::from_secs(5))).code,
+        Some(3),
+        "write outside allowlist must fail"
+    );
+    assert!(!denied.join("out").exists());
+    let _ = std::fs::remove_dir_all(&root);
 }
