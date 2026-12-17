@@ -13,3 +13,4 @@ path = "src/main.rs"
 wh-domain.workspace = true
 wh-platform.workspace = true
 wh-app.workspace = true
+nix.workspace = true

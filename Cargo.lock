@@ -463,6 +463,7 @@ dependencies = [
 name = "wh-supervisor"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "wh-app",
  "wh-domain",
  "wh-platform",
