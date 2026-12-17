@@ -65,8 +65,8 @@ an error and boot exits 1.
 
 1. Pull the new image tag.
 2. Stop the container cleanly (`podman stop --time 180`); the supervisor runs
-   final persistence within its shutdown budget when the reactor stopped
-   cleanly.
+   final persistence within its shutdown budget, waiting first for any
+   in-flight background task to release the persistence gate.
 3. Recreate the container with the same volumes and env file.
 4. Verify `podman exec vaultwarden /entrypoint --healthcheck` / `GET /alive`
    and inspect the first boot log lines.
@@ -90,9 +90,10 @@ requires the old volumes, not only the old image.
   paths/methods. The image healthcheck runs `/entrypoint --healthcheck`.
 - SIGTERM/SIGINT/SIGHUP/SIGQUIT trigger child SIGTERM, a grace period,
   escalation to SIGKILL, and final persistence bounded by `persist`
-  budgets when the background reactor stops within its 2 s stop window. If a
-  background task is still running, final persistence is skipped and logged
-  to avoid concurrent writes. A repeated stop shortens the final budget.
+  budgets. The reactor stop window remains 2 s; if a background task is still
+  running, final persistence waits for it to release the shared persistence
+  gate inside the persist budget and skips with a log entry only if the budget
+  expires. A repeated stop shortens the final budget.
 - Vaultwarden's exit code is propagated; a tailscaled exit tears down the
   vault with exit 1.
 

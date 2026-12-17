@@ -230,8 +230,10 @@ contains new-format backups.
 - The background reactor performs an immediate bulk sync restore (retrying
   failed or incomplete downloads), then periodic sync pushes and backups at
   their configured intervals. Final shutdown runs a backup tick and a state
-  push within the persist budget when the reactor stopped within its 2 s
-  stop window; otherwise final persistence is skipped and logged.
+  push within the persist budget. Background tasks and final persistence share
+  a persistence gate, so final persistence waits for any in-flight task to
+  finish inside that budget; the reactor stop remains bounded at 2 s, and
+  final persistence is skipped and logged only if the persist budget expires.
 - Sync restore is fill-only: existing local paths are skipped. Downloads are
   verified into staging and hard-linked into place; failures are recorded in
   the incomplete sidecar.
@@ -245,8 +247,10 @@ contains new-format backups.
   mask and read through signalfd before worker threads start; children unblock
   their mask in pre_exec. A stop request terminates children with SIGTERM,
   escalates to SIGKILL after the grace period, and runs final persistence
-  when the background reactor stopped cleanly. A repeated stop shortens the
-  final persist budget. Vaultwarden's exit code is
+  after the background reactor stops or, if it is still running after the 2 s
+  stop window, once its in-flight task releases the persistence gate within
+  the persist budget. A repeated stop shortens the final persist budget.
+  Vaultwarden's exit code is
   propagated (signaled/timed-out/failed becomes 1); tailscaled exit tears
   down the vault with exit 1.
 
@@ -317,7 +321,8 @@ once; run `/entrypoint --healthcheck` (for example
   post-quantum key exchange (X25519MLKEM768).
 - Boot sweeps stale files in `/state/control/staging` without following
   symlinks; an unexpected directory there fails boot closed. The reactor stop
-  is bounded and logs/detaches if a task is stuck.
+  is bounded and logs/detaches if a task is stuck; final persistence waits for
+  that task through the persistence gate inside the persist budget.
 - SQLite restore verifies integrity, rejects zero-byte/corrupt databases as
   invalid, removes WAL/SHM/journal siblings before publication, and publishes
   with a no-replace hard link; it does not use the legacy `/proc/self/fd`

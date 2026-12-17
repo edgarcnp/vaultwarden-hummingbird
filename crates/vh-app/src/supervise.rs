@@ -15,7 +15,9 @@ use vh_platform::sqlite;
 use crate::backup_engine::{BackupEngine, RestoreOutcome};
 
 use crate::gate;
-use crate::maintenance::{Reactor, final_persist, log_restore_outcome, log_sync_outcome};
+use crate::maintenance::{
+    PersistenceGate, Reactor, final_persist, log_restore_outcome, log_sync_outcome,
+};
 pub use crate::services::Programs;
 use crate::services::{self};
 pub use crate::supervise_support::Timeouts;
@@ -445,10 +447,16 @@ impl Supervisor {
                 let _ = child.child.signal(Signal::Term);
             }
         }
+        let gate = reactor.as_ref().map(Reactor::persistence_gate);
         let reactor_stopped = match reactor {
             Some(reactor) => reactor.stop_bounded(Duration::from_secs(2)),
             None => true,
         };
+        if !reactor_stopped {
+            log(
+                "maintenance reactor still running; waiting for in-flight persistence before final persistence",
+            );
+        }
         let term = self.deps.timeouts.term_grace;
         let exited = self.wait_exited(&children, term, &mut forced);
         if !exited {
@@ -466,14 +474,8 @@ impl Supervisor {
         } else {
             self.deps.timeouts.persist
         };
-        if reactor_stopped {
-            let ctx = Ctx::timeout(budget, Cancel::new());
-            self.final_persist(&ctx);
-        } else {
-            log(
-                "maintenance reactor still running; skipping final persistence to avoid concurrent writes",
-            );
-        }
+        let ctx = Ctx::timeout(budget, Cancel::new());
+        self.final_persist(&ctx, gate.as_deref());
         exit_code
     }
 
@@ -508,14 +510,26 @@ impl Supervisor {
         }
     }
 
-    fn final_persist(&self, ctx: &Ctx) {
-        if let Some(store) = self.deps.store.as_ref() {
-            final_persist(
-                &self.settings,
-                store.as_ref(),
-                self.deps.clock.as_ref(),
-                ctx,
-            );
-        }
+    fn final_persist(&self, ctx: &Ctx, gate: Option<&PersistenceGate>) {
+        let Some(store) = self.deps.store.as_ref() else {
+            return;
+        };
+        let guard = match gate {
+            Some(gate) => match gate.acquire(ctx) {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    log("final persistence budget expired waiting for in-flight maintenance");
+                    return;
+                }
+            },
+            None => None,
+        };
+        final_persist(
+            &self.settings,
+            store.as_ref(),
+            self.deps.clock.as_ref(),
+            ctx,
+        );
+        drop(guard);
     }
 }

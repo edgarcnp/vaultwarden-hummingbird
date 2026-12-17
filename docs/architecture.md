@@ -86,10 +86,12 @@ supervisor. On stop, the supervisor cancels background work, sends SIGTERM to
 children without waiting on a blocked network call, waits the term grace
 period (10 s default), escalates to SIGKILL (5 s grace), then runs final
 persistence (database dump if enabled, then state push) within a bounded
-budget (120 s normal, 15 s after a repeated stop). If the background reactor
-does not stop within its 2 s stop window, final persistence is skipped and
-logged to avoid concurrent writes. Vaultwarden's exit code is propagated; a
-tailscaled exit tears down the vault with exit 1.
+budget (120 s normal, 15 s after a repeated stop). Background tasks and final
+persistence share a persistence gate: if the reactor does not stop within its
+2 s stop window, final persistence waits for the in-flight task to release the
+gate inside the persist budget and skips with a log entry only if the budget
+expires. Vaultwarden's exit code is propagated; a tailscaled exit tears down
+the vault with exit 1.
 
 ## Security model
 

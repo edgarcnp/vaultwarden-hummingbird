@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use vh_domain::config::Settings;
-use vh_domain::ctx::{Cancel, Ctx};
+use vh_domain::ctx::{Cancel, Cancelled, Ctx};
 use vh_domain::ports::ObjectStore;
 use vh_domain::time::Clock;
 
@@ -12,6 +12,60 @@ use crate::backup_engine::{BackupEngine, BackupOutcome, RestoreOutcome};
 use crate::sync_engine::{RestoreScope, SyncEngine, SyncOutcome};
 
 const RESTORE_RETRY_DELAY: Duration = Duration::from_secs(60);
+const GATE_WAIT_SLICE: Duration = Duration::from_millis(25);
+
+pub(crate) struct PersistenceGate {
+    busy: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl PersistenceGate {
+    fn new() -> Self {
+        Self {
+            busy: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(&self, ctx: &Ctx) -> Result<PersistenceGuard<'_>, Cancelled> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            ctx.check()?;
+            if !*busy {
+                *busy = true;
+                return Ok(PersistenceGuard { gate: self });
+            }
+            let wait = match ctx.remaining() {
+                Some(remaining) => remaining.min(GATE_WAIT_SLICE),
+                None => GATE_WAIT_SLICE,
+            };
+            if wait.is_zero() {
+                return Err(Cancelled);
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(busy, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            busy = guard;
+        }
+    }
+}
+
+pub(crate) struct PersistenceGuard<'a> {
+    gate: &'a PersistenceGate,
+}
+
+impl Drop for PersistenceGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self
+            .gate
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *busy = false;
+        self.gate.changed.notify_all();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskKind {
@@ -41,6 +95,7 @@ pub struct Reactor {
     cancel: Cancel,
     wake: Arc<(Mutex<bool>, Condvar)>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    gate: Arc<PersistenceGate>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -54,7 +109,9 @@ impl Reactor {
         let cancel = Cancel::new();
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new(PersistenceGate::new());
         let thread_cancel = cancel.clone();
+        let thread_gate = Arc::clone(&gate);
         let thread_wake = Arc::clone(&wake);
         let thread_done = Arc::clone(&done);
         let thread_settings = settings.clone();
@@ -68,6 +125,7 @@ impl Reactor {
                     clock,
                     tasks,
                     thread_cancel,
+                    thread_gate,
                     thread_wake,
                 );
             })
@@ -76,8 +134,13 @@ impl Reactor {
             cancel,
             wake,
             done,
+            gate,
             join: Some(join),
         })
+    }
+
+    pub(crate) fn persistence_gate(&self) -> Arc<PersistenceGate> {
+        Arc::clone(&self.gate)
     }
 
     pub fn stop(self) {
@@ -205,6 +268,7 @@ fn reactor_loop(
     clock: Arc<dyn Clock>,
     mut tasks: Vec<Task>,
     cancel: Cancel,
+    gate: Arc<PersistenceGate>,
     wake: Arc<(Mutex<bool>, Condvar)>,
 ) {
     loop {
@@ -214,7 +278,14 @@ fn reactor_loop(
         let now = Instant::now();
         if let Some(index) = tasks.iter().position(|task| task.next <= now) {
             let task = tasks.remove(index);
-            let retry = run_task(settings, store.as_ref(), clock.as_ref(), &cancel, task.kind);
+            let retry = run_task(
+                settings,
+                store.as_ref(),
+                clock.as_ref(),
+                &cancel,
+                &gate,
+                task.kind,
+            );
             if cancel.is_cancelled() {
                 break;
             }
@@ -266,9 +337,14 @@ fn run_task(
     store: &dyn ObjectStore,
     clock: &dyn Clock,
     cancel: &Cancel,
+    gate: &PersistenceGate,
     kind: TaskKind,
 ) -> bool {
     let ctx = Ctx::unbounded(cancel.clone());
+    let _guard = match gate.acquire(&ctx) {
+        Ok(guard) => guard,
+        Err(_) => return false,
+    };
     match kind {
         TaskKind::BulkRestore => match SyncEngine::new(settings, store, clock) {
             Ok(engine) => {
@@ -364,6 +440,23 @@ pub fn log_restore_outcome(task: &str, outcome: &RestoreOutcome) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistence_gate_times_out_and_allows_reacquire() {
+        let gate = Arc::new(PersistenceGate::new());
+        let held = gate
+            .acquire(&Ctx::unbounded(Cancel::new()))
+            .expect("initial gate acquire");
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            let ctx = Ctx::timeout(Duration::from_millis(40), Cancel::new());
+            waiter_gate.acquire(&ctx).is_ok()
+        });
+        assert!(!waiter.join().expect("gate waiter thread"));
+        drop(held);
+        let ctx = Ctx::timeout(Duration::from_millis(100), Cancel::new());
+        assert!(gate.acquire(&ctx).is_ok());
+    }
 
     #[test]
     fn bulk_restore_retries_only_failed_or_incomplete_outcomes() {

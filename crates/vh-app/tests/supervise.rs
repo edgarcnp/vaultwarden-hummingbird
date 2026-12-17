@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use vh_app::supervise::{Programs, Supervisor, SupervisorDeps, Timeouts};
 use vh_domain::config::{Settings, resolve};
+use vh_domain::content::ContentHash;
 use vh_domain::ctx::Ctx;
 use vh_domain::paths::Layout;
-use vh_domain::ports::ObjectStore;
+use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError};
 use vh_domain::process::{ChildProcess, ExitStatus, ProcessHost, ProcessSpec, Signal, WaitOutcome};
 use vh_domain::time::{Clock, Timestamp};
 use vh_platform::memory_store::MemoryObjectStore;
@@ -128,6 +129,7 @@ struct FakeHost {
     vault_spawned: (Mutex<bool>, Condvar),
     serve_status_ok: AtomicBool,
     tailscaled_exit_early: AtomicBool,
+    vault_spawn_flag: Mutex<Option<Arc<AtomicBool>>>,
     next_pid: AtomicUsize,
 }
 
@@ -141,8 +143,13 @@ impl FakeHost {
             vault_spawned: (Mutex::new(false), Condvar::new()),
             serve_status_ok: AtomicBool::new(true),
             tailscaled_exit_early: AtomicBool::new(false),
+            vault_spawn_flag: Mutex::new(None),
             next_pid: AtomicUsize::new(1000),
         })
+    }
+
+    fn set_vault_spawn_flag(&self, flag: Arc<AtomicBool>) {
+        *self.vault_spawn_flag.lock().unwrap() = Some(flag);
     }
 
     fn specs(&self) -> Vec<ProcessSpec> {
@@ -223,6 +230,9 @@ impl FakeHost {
             "vaultwarden" => {
                 let state = FakeState::running();
                 *self.vault.lock().unwrap() = Some(Arc::clone(&state));
+                if let Some(flag) = self.vault_spawn_flag.lock().unwrap().as_ref() {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let (lock, cv) = &self.vault_spawned;
                 *lock.lock().unwrap() = true;
                 cv.notify_all();
@@ -312,6 +322,127 @@ fn deps(host: Arc<FakeHost>, store: Option<Arc<dyn ObjectStore>>) -> SupervisorD
         clock: Arc::new(TestClock),
         programs: programs(),
         timeouts: timeouts(),
+    }
+}
+
+struct BlockingStore {
+    inner: MemoryObjectStore,
+    armed: Arc<AtomicBool>,
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+}
+
+impl BlockingStore {
+    fn new(armed: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: MemoryObjectStore::default(),
+            armed,
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn wait_entered(&self, timeout: Duration) {
+        let (lock, cv) = &self.entered;
+        let mut entered = lock.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !*entered {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "reactor never reached the blocking store");
+            let (guard, _) = cv.wait_timeout(entered, left).unwrap();
+            entered = guard;
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &self.release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    fn wait_for_release(&self) {
+        let (lock, cv) = &self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+    }
+}
+
+impl ObjectStore for BlockingStore {
+    fn put_bytes(&self, key: &str, bytes: &[u8], ctx: &Ctx) -> Result<(), StoreError> {
+        self.inner.put_bytes(key, bytes, ctx)
+    }
+
+    fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        sha256: &ContentHash,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        self.inner.put_file(key, path, size, sha256, ctx)
+    }
+
+    fn get_bytes(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_bytes(key, max_bytes, ctx)
+    }
+
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::VersionedBytes>, StoreError> {
+        if self.armed.load(Ordering::SeqCst) {
+            let (lock, cv) = &self.entered;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            self.wait_for_release();
+        }
+        self.inner.get_bytes_versioned(key, max_bytes, ctx)
+    }
+
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        self.inner.put_bytes_versioned(key, bytes, expected, ctx)
+    }
+
+    fn get_to_file(
+        &self,
+        key: &str,
+        dst: &Path,
+        expect: &Expect,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        self.inner.get_to_file(key, dst, expect, ctx)
+    }
+
+    fn head(&self, key: &str, ctx: &Ctx) -> Result<Option<ObjectMeta>, StoreError> {
+        self.inner.head(key, ctx)
+    }
+
+    fn list(&self, prefix: &str, ctx: &Ctx) -> Result<Vec<ListedObject>, StoreError> {
+        self.inner.list(prefix, ctx)
+    }
+
+    fn delete(&self, key: &str, ctx: &Ctx) -> Result<(), StoreError> {
+        self.inner.delete(key, ctx)
+    }
+
+    fn delete_many(&self, keys: &[String], ctx: &Ctx) -> Result<(), StoreError> {
+        self.inner.delete_many(keys, ctx)
     }
 }
 
@@ -485,6 +616,77 @@ fn final_persist_dumps_database_then_pushes_state() {
             .unwrap()
             .is_some(),
         "final state push must publish a manifest"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shutdown_waits_for_in_flight_reactor_task_before_final_persistence() {
+    let root = scratch("shutdown-gate");
+    let l = Layout::new(root.join("data"), root.join("state"));
+    std::fs::create_dir_all(l.data_root()).unwrap();
+    let conn = rusqlite::Connection::open(l.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL); INSERT INTO items(value) VALUES ('x');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let gate = free_port();
+    let vault = free_port();
+    let mut pairs = base_pairs(gate, vault, false);
+    pairs.extend([
+        ("VH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+        ("VH_BACKUP_ENABLED".into(), "true".into()),
+    ]);
+    let cfg = settings(&l, pairs);
+    let armed = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(BlockingStore::new(Arc::clone(&armed)));
+    let host = FakeHost::new();
+    host.set_vault_spawn_flag(Arc::clone(&armed));
+    let sup = Supervisor::new(
+        cfg,
+        deps(
+            Arc::clone(&host),
+            Some(Arc::clone(&store) as Arc<dyn ObjectStore>),
+        ),
+    )
+    .expect("supervisor");
+    let stop = sup.stop_handle();
+    let runner = std::thread::spawn(move || sup.run());
+    host.wait_vault_spawned(Duration::from_secs(5));
+    store.wait_entered(Duration::from_secs(5));
+
+    std::fs::write(l.data_root().join("config.json"), b"final-config").unwrap();
+    let stop_started = Instant::now();
+    stop.stop();
+    std::thread::sleep(Duration::from_millis(2200));
+    store.release();
+    let code = runner.join().unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        stop_started.elapsed() >= Duration::from_millis(2200),
+        "reactor task did not hold persistence past the stop window"
+    );
+
+    let ctx = Ctx::unbounded(vh_domain::ctx::Cancel::new());
+    assert!(
+        store
+            .get_bytes("team/backup/manifest", 1 << 20, &ctx)
+            .unwrap()
+            .is_some(),
+        "final backup tick must run after the in-flight reactor task releases"
+    );
+    assert!(
+        store
+            .get_bytes("team/manifest", 1 << 20, &ctx)
+            .unwrap()
+            .is_some(),
+        "final state push must run after the in-flight reactor task releases"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
