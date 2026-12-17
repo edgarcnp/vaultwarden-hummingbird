@@ -1,5 +1,6 @@
 //! Pure domain types and policy for the hummingbird supervisor.
 
+pub mod backup;
 pub mod config;
 pub mod content;
 pub mod ctx;
