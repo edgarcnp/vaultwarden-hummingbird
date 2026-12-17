@@ -4,7 +4,7 @@ The runtime is a Rust workspace at the repository root:
 `vh-domain` (pure policy/codecs), `vh-platform` (filesystem, Landlock,
 process, SQLite, S3 adapters), `vh-app` (engines, gate, services, supervisor
 orchestration), and `vh-supervisor` (the `/entrypoint` binary). The legacy
-`supervisor/` directory is excluded from the workspace and left untouched.
+`supervisor/` tree was removed; this workspace is the only implementation.
 
 ## What you need
 
@@ -48,7 +48,6 @@ Containerfile             multi-stage image build
 compose.yaml              local container runner
 scripts/                  smoke, pin verification, lint, image pruning
 docs/                     operator and developer documentation
-supervisor/               legacy tree, excluded from workspace
 ```
 
 ## Testing the image

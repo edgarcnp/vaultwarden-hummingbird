@@ -64,10 +64,10 @@ exits 1.
 4. Verify `vh-supervisor --healthcheck` / `GET /alive` and inspect the first
    boot log lines.
 
-The clean-slate supervisor is a **new bucket format**. The legacy
-`supervisor/` image and the clean-slate image do not share env keys, layout
-paths, manifests, sidecars, or dump names. Plan a one-way cutover to a fresh
-bucket/prefix as described in [clean-slate.md](clean-slate.md).
+The clean-slate supervisor is a **new bucket format**. A legacy supervisor
+image and the clean-slate image do not share env keys, layout paths, manifests,
+sidecars, or dump names. Plan a one-way cutover to a fresh bucket/prefix as
+described in [clean-slate.md](clean-slate.md).
 
 ## Rolling back
 

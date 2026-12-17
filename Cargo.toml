@@ -6,7 +6,6 @@ members = [
     "crates/vh-app",
     "crates/vh-supervisor",
 ]
-exclude = ["supervisor"]
 
 [workspace.package]
 version = "0.1.0"

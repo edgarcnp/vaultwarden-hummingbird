@@ -41,6 +41,6 @@ gh attestation verify oci://ghcr.io/edgarcnp/vaultwarden-hummingbird:<version> \
 ## Rolling back
 
 Pin the previous version tag or digest. Within the clean-slate series, image
-rollback keeps the volumes and bucket compatible. Rolling back to the legacy
-`supervisor/` image requires its old volumes and bucket; the two designs do
+rollback keeps the volumes and bucket compatible. Rolling back to a legacy
+supervisor image requires its old volumes and bucket; the two designs do
 not share config keys, layout paths, manifests, or sidecars.

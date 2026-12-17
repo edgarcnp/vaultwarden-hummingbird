@@ -28,8 +28,8 @@ disclosure.
 
 ## Scope
 
-In scope: the supervisor (`supervisor/`), the image and its build, the
-compose/run layout, and the documented defaults.
+In scope: the supervisor (`crates/vh-supervisor/` and workspace crates), the
+image and its build, the compose/run layout, and the documented defaults.
 
 Out of scope: vulnerabilities in Vaultwarden, Tailscale, the base images, or
 your S3 provider; report those upstream. A misconfigured bucket, a leaked auth

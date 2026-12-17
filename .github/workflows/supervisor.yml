@@ -1,6 +1,5 @@
-# The clean-slate Rust workspace: lint and rustdoc -> test -> build,
-# gated in that order. Root Cargo.toml/Cargo.lock only; the legacy
-# supervisor/ tree is excluded from the workspace.
+# The Rust workspace: lint and rustdoc -> test -> build,
+# gated in that order. Root Cargo.toml/Cargo.lock only.
 name: Supervisor
 
 on:

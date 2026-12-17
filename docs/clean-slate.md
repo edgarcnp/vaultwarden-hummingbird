@@ -1,14 +1,11 @@
 # Clean-slate supervisor and migration
 
 The root Cargo workspace (`vh-domain`, `vh-platform`, `vh-app`,
-`vh-supervisor`) is a clean-slate replacement for the legacy `supervisor/`
-implementation. It has new `VH_*` configuration, a fixed layout, and new
-bucket/local sidecar formats. Legacy keys, bucket layouts, and sidecars are
-not read. Plan a cutover to a fresh bucket prefix or bucket.
-
-The legacy `supervisor/` tree is excluded from the workspace and left
-untouched as a historical reference; packaging, CI, and docs build the root
-workspace.
+`vh-supervisor`) is the supervisor implementation. It has `VH_*`
+configuration, a fixed layout, and new bucket/local sidecar formats. Legacy
+keys, bucket layouts, and sidecars are not read. The legacy `supervisor/`
+tree was removed; packaging, CI, and docs build this workspace. Plan a cutover
+to a fresh bucket prefix or bucket.
 
 ## Fixed layout
 
