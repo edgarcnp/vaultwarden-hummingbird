@@ -2,6 +2,7 @@
 
 pub mod backup_engine;
 mod backup_sidecars;
+pub mod config_plan;
 pub mod gate;
 mod identity;
 pub mod scan;
