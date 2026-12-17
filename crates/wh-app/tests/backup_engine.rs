@@ -313,3 +313,40 @@ fn cancelled_context_aborts_tick_without_publishing() {
     assert!(manifest(&store, &ctx()).is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn adopt_records_bucket_newest_generation_and_allows_future_ticks() {
+    let producer_root = scratch("adopt-producer");
+    let pl = layout(&producer_root);
+    let ps = settings_for(&pl, "3");
+    let store = MemoryObjectStore::default();
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    make_db(&pl.db_path(), 1);
+    let producer = engine(&ps, &store, &clock);
+    assert_eq!(
+        producer.tick(&ctx()),
+        BackupOutcome::Persisted { generation: 1 }
+    );
+
+    let other_root = scratch("adopt-other");
+    let ol = layout(&other_root);
+    let os = settings_for(&ol, "3");
+    make_db(&ol.db_path(), 3);
+    let other = engine(&os, &store, &clock);
+    assert_eq!(other.adopt(&ctx()).unwrap(), Some(1));
+    clock.set(1_700_000_010);
+    assert_eq!(
+        other.tick(&ctx()),
+        BackupOutcome::Persisted { generation: 2 }
+    );
+
+    let empty_root = scratch("adopt-empty");
+    let el = layout(&empty_root);
+    let es = settings_for(&el, "3");
+    let empty_store = MemoryObjectStore::default();
+    let empty = engine(&es, &empty_store, &clock);
+    assert_eq!(empty.adopt(&ctx()).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&producer_root);
+    let _ = std::fs::remove_dir_all(&other_root);
+    let _ = std::fs::remove_dir_all(&empty_root);
+}

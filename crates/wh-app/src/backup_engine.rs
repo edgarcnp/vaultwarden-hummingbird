@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use wh_domain::backup::{
     AfterCandidate, BackupId, BackupManifest, CandidateVerdict, DumpFingerprint, RestorePlan,
-    TickError, TickInput, TickOutcome, after_candidate, plan_restore, plan_tick,
+    TickError, TickInput, TickOutcome, adopt_generation, after_candidate, plan_restore, plan_tick,
 };
 use wh_domain::config::{S3Settings, Settings};
 use wh_domain::ctx::Ctx;
@@ -139,6 +139,24 @@ impl<'a> BackupEngine<'a> {
                 OpError::Failed(m)
             }
         })
+    }
+
+    /// Adopt the bucket's newest backup generation as local lineage.
+    pub fn adopt(&self, ctx: &Ctx) -> Result<Option<u64>, String> {
+        if ctx.check().is_err() {
+            return Err("backup adopt aborted".into());
+        }
+        let manifest = self.read_manifest(ctx).map_err(|e| match e {
+            OpError::Aborted => "backup adopt aborted".to_string(),
+            OpError::Failed(msg) => msg,
+        })?;
+        let Some(generation) = adopt_generation(manifest.as_ref()) else {
+            return Ok(None);
+        };
+        let mut sidecars = BackupSidecars::load(&self.layout, self.s3)?;
+        sidecars.lineage = Some(generation);
+        sidecars.save(&self.layout, self.s3, ctx)?;
+        Ok(Some(generation))
     }
 
     pub fn tick(&self, ctx: &Ctx) -> BackupOutcome {
