@@ -29,7 +29,9 @@ impl RelativePath {
             return Err(PathError::new("path has leading or trailing whitespace"));
         }
         if input.starts_with('/') || input.ends_with('/') {
-            return Err(PathError::new("path must be relative without a trailing slash"));
+            return Err(PathError::new(
+                "path must be relative without a trailing slash",
+            ));
         }
         if input.contains('\\') {
             return Err(PathError::new("path must use '/' separators"));
@@ -44,7 +46,9 @@ impl RelativePath {
                 return Err(PathError::new("path contains an empty or dot component"));
             }
             if part.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(PathError::new("path contains whitespace or a control character"));
+                return Err(PathError::new(
+                    "path contains whitespace or a control character",
+                ));
             }
         }
         Ok(Self(input.to_owned()))
@@ -272,14 +276,15 @@ pub fn durable_class(layout: &Layout, rel: &RelativePath) -> Option<DurableClass
 }
 
 /// Whether local deletion of this path is allowed to become a tombstone.
-/// Identity, certificates, and signing keys are never deletable.
-pub fn is_deletable(layout: &Layout, rel: &RelativePath) -> bool {
-    if local_path(layout, rel).is_none() {
-        return false;
-    }
+/// Identity, certificates, signing keys, and vault config are never deletable.
+pub fn is_deletable_relative(rel: &RelativePath) -> bool {
     let parts: Vec<&str> = rel.components().collect();
     matches!(
         parts.as_slice(),
-        ["vault", "config.json"] | ["vault", "attachments", ..] | ["vault", "sends", ..]
+        ["vault", "attachments", ..] | ["vault", "sends", ..]
     )
+}
+
+pub fn is_deletable(layout: &Layout, rel: &RelativePath) -> bool {
+    local_path(layout, rel).is_some() && is_deletable_relative(rel)
 }

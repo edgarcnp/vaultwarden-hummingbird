@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
-use wh_domain::paths::{
-    DurableClass, Layout, RelativePath, local_path, logical_path_from_local,
-};
+use wh_domain::paths::{DurableClass, Layout, RelativePath, local_path, logical_path_from_local};
 
 fn rel(s: &str) -> RelativePath {
     RelativePath::parse(s).expect("valid relative path")
@@ -9,7 +7,11 @@ fn rel(s: &str) -> RelativePath {
 
 #[test]
 fn relative_path_accepts_plain_nested_paths() {
-    for s in ["node/state", "vault/attachments/a/b.png", "vault/rsa_key.pem"] {
+    for s in [
+        "node/state",
+        "vault/attachments/a/b.png",
+        "vault/rsa_key.pem",
+    ] {
         assert_eq!(rel(s).as_str(), s);
     }
 }
@@ -41,7 +43,10 @@ fn container_layout_is_fixed() {
     assert_eq!(l.data_root(), Path::new("/data"));
     assert_eq!(l.state_root(), Path::new("/state"));
     assert_eq!(l.node_dir(), Path::new("/state/node"));
-    assert_eq!(l.node_state_file(), Path::new("/state/node/tailscaled.state"));
+    assert_eq!(
+        l.node_state_file(),
+        Path::new("/state/node/tailscaled.state")
+    );
     assert_eq!(l.node_socket(), Path::new("/state/node/tailscaled.sock"));
     assert_eq!(l.node_cert_dir(), Path::new("/state/node/certs"));
     assert_eq!(l.control_dir(), Path::new("/state/control"));
@@ -53,7 +58,10 @@ fn container_layout_is_fixed() {
 #[test]
 fn test_layout_roots_are_independent() {
     let l = Layout::new(PathBuf::from("/tmp/x/data"), PathBuf::from("/tmp/x/state"));
-    assert_eq!(l.node_state_file(), Path::new("/tmp/x/state/node/tailscaled.state"));
+    assert_eq!(
+        l.node_state_file(),
+        Path::new("/tmp/x/state/node/tailscaled.state")
+    );
     assert_eq!(l.db_path(), Path::new("/tmp/x/data/db.sqlite3"));
 }
 
@@ -126,14 +134,20 @@ fn local_paths_round_trip_to_logical_paths() {
         "/state/node/tailscaled.sock",
         "/elsewhere/vault/config.json",
     ] {
-        assert!(logical_path_from_local(&l, Path::new(foreign)).is_none(), "{foreign}");
+        assert!(
+            logical_path_from_local(&l, Path::new(foreign)).is_none(),
+            "{foreign}"
+        );
     }
 }
 
 #[test]
 fn durability_classes_and_deletability_are_consistent() {
     assert!(local_path(&Layout::container(), &rel("node/state")).is_some());
-    assert_eq!(local_path(&Layout::container(), &rel("vault/config.json")).is_some(), true);
+    assert_eq!(
+        local_path(&Layout::container(), &rel("vault/config.json")).is_some(),
+        true
+    );
     let l = Layout::container();
     macro_rules! class {
         ($p:expr) => {
