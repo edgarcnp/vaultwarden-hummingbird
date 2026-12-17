@@ -46,15 +46,15 @@ fn reactor_runs_periodic_sync_and_backup_until_stopped() {
     .unwrap();
     drop(conn);
     let pairs = vec![
-        ("WH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
-        ("WH_S3_BUCKET".into(), "bucket".into()),
-        ("WH_S3_PREFIX".into(), "team".into()),
-        ("WH_S3_ACCESS_KEY".into(), "AKIA".into()),
-        ("WH_S3_SECRET_KEY".into(), "secret".into()),
-        ("WH_S3_SYNC_INTERVAL".into(), "1".into()),
-        ("WH_BACKUP_ENABLED".into(), "true".into()),
-        ("WH_BACKUP_INTERVAL".into(), "1".into()),
-        ("WH_TAILSCALE_AUTHKEY".into(), "tskey".into()),
+        ("VH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+        ("VH_S3_SYNC_INTERVAL".into(), "1".into()),
+        ("VH_BACKUP_ENABLED".into(), "true".into()),
+        ("VH_BACKUP_INTERVAL".into(), "1".into()),
+        ("VH_TAILSCALE_AUTHKEY".into(), "tskey".into()),
     ];
     let settings: Settings = resolve(&pairs, &[], layout.clone()).expect("config");
     let store = Arc::new(MemoryObjectStore::default());

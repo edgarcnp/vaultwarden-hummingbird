@@ -144,7 +144,7 @@ More cases: [troubleshooting](docs/operations.md#troubleshooting).
 | [Operations](docs/operations.md) | Deploy, upgrade, rollback, troubleshooting |
 | [Development](docs/development.md) | Build, test, source map, house rules |
 | [Releasing](docs/releasing.md) | Tags, workflows, image retention |
-| [Clean-slate supervisor](docs/clean-slate.md) | New `WH_*` config, fixed layout, bucket/sidecar formats, migration, known gaps |
+| [Clean-slate supervisor](docs/clean-slate.md) | New `VH_*` config, fixed layout, bucket/sidecar formats, migration, known gaps |
 | [Security policy](SECURITY.md) | Reporting and scope |
 
 The clean-slate Rust workspace under `crates/` is documented separately in

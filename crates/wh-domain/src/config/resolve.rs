@@ -21,7 +21,7 @@ pub fn resolve(
     let mut errors = Vec::new();
     let mut env = BTreeMap::new();
     for (k, v) in env_pairs {
-        if k.starts_with("WH_") {
+        if k.starts_with("VH_") {
             if schema_def(k).is_none() {
                 errors.push(ConfigError::new(k, "unknown supervisor key"));
             } else if v.chars().any(char::is_control) {
@@ -40,7 +40,7 @@ pub fn resolve(
             ));
             continue;
         }
-        if k.starts_with("WH_") {
+        if k.starts_with("VH_") {
             if schema_def(k).is_none() {
                 errors.push(ConfigError::new(k, "unknown supervisor key"));
                 continue;
@@ -61,12 +61,12 @@ pub fn resolve(
     }
     let src = Sources { env, file };
 
-    let gate_port = parse_port(&src, "WH_GATE_PORT", &mut errors).unwrap_or(8080);
-    let vault_port = if src.present("WH_VAULT_PORT") || src.raw("WH_VAULT_PORT").is_some() {
-        parse_port(&src, "WH_VAULT_PORT", &mut errors).unwrap_or(8081)
+    let gate_port = parse_port(&src, "VH_GATE_PORT", &mut errors).unwrap_or(8080);
+    let vault_port = if src.present("VH_VAULT_PORT") || src.raw("VH_VAULT_PORT").is_some() {
+        parse_port(&src, "VH_VAULT_PORT", &mut errors).unwrap_or(8081)
     } else if gate_port == u16::MAX {
         errors.push(ConfigError::new(
-            "WH_GATE_PORT",
+            "VH_GATE_PORT",
             "leaves no room for the loopback vault port",
         ));
         8081
@@ -75,33 +75,33 @@ pub fn resolve(
     };
     if gate_port != 0 && vault_port == gate_port {
         errors.push(ConfigError::new(
-            "WH_VAULT_PORT",
-            "must differ from WH_GATE_PORT",
+            "VH_VAULT_PORT",
+            "must differ from VH_GATE_PORT",
         ));
     }
 
-    let single_uid = parse_bool(&src, "WH_SINGLE_UID", &mut errors).unwrap_or(false);
-    let userspace = parse_bool(&src, "WH_TAILSCALE_USERSPACE", &mut errors).unwrap_or(true);
+    let single_uid = parse_bool(&src, "VH_SINGLE_UID", &mut errors).unwrap_or(false);
+    let userspace = parse_bool(&src, "VH_TAILSCALE_USERSPACE", &mut errors).unwrap_or(true);
     if single_uid && !userspace {
         errors.push(ConfigError::new(
-            "WH_SINGLE_UID",
-            "requires WH_TAILSCALE_USERSPACE=true",
+            "VH_SINGLE_UID",
+            "requires VH_TAILSCALE_USERSPACE=true",
         ));
     }
 
-    let authkey = parse_optional(&src, "WH_TAILSCALE_AUTHKEY", &mut errors)
+    let authkey = parse_optional(&src, "VH_TAILSCALE_AUTHKEY", &mut errors)
         .filter(|v| !v.is_empty())
         .map(SecretString::new);
-    let hostname = parse_hostname(&src, "WH_TAILSCALE_HOSTNAME", &mut errors)
+    let hostname = parse_hostname(&src, "VH_TAILSCALE_HOSTNAME", &mut errors)
         .unwrap_or_else(|| "vaultwarden-hummingbird".to_owned());
-    let serve = parse_bool(&src, "WH_TAILSCALE_SERVE", &mut errors).unwrap_or(true);
-    let service = parse_service(&src, "WH_TAILSCALE_SERVICE", &mut errors);
-    let state = match src.raw("WH_TAILSCALE_STATE") {
+    let serve = parse_bool(&src, "VH_TAILSCALE_SERVE", &mut errors).unwrap_or(true);
+    let service = parse_service(&src, "VH_TAILSCALE_SERVICE", &mut errors);
+    let state = match src.raw("VH_TAILSCALE_STATE") {
         Some("memory") => NodeStateMode::Memory,
         Some("file") | None => NodeStateMode::File,
         Some(_) => {
             errors.push(ConfigError::new(
-                "WH_TAILSCALE_STATE",
+                "VH_TAILSCALE_STATE",
                 "expected 'file' or 'memory'",
             ));
             NodeStateMode::File
@@ -109,17 +109,17 @@ pub fn resolve(
     };
 
     let s3_requested = S3_KEYS.iter().any(|k| src.present(k));
-    let allow_http = parse_bool(&src, "WH_S3_ALLOW_HTTP", &mut errors).unwrap_or(false);
+    let allow_http = parse_bool(&src, "VH_S3_ALLOW_HTTP", &mut errors).unwrap_or(false);
     let s3 = if s3_requested {
         let endpoint = parse_endpoint(&src, allow_http, &mut errors);
         let bucket = parse_bucket(&src, &mut errors);
         let access =
-            parse_required_text(&src, "WH_S3_ACCESS_KEY", &mut errors).map(SecretString::new);
+            parse_required_text(&src, "VH_S3_ACCESS_KEY", &mut errors).map(SecretString::new);
         let secret =
-            parse_required_text(&src, "WH_S3_SECRET_KEY", &mut errors).map(SecretString::new);
+            parse_required_text(&src, "VH_S3_SECRET_KEY", &mut errors).map(SecretString::new);
         let region = parse_region(&src, &mut errors);
         let prefix = parse_prefix(&src, &mut errors);
-        let path_style = parse_bool(&src, "WH_S3_PATH_STYLE", &mut errors).unwrap_or(true);
+        let path_style = parse_bool(&src, "VH_S3_PATH_STYLE", &mut errors).unwrap_or(true);
         let ca_file = parse_ca_file(&src, &layout, &mut errors);
         match (endpoint, bucket, access, secret) {
             (Some(endpoint), Some(bucket), Some(access_key), Some(secret_key)) => {
@@ -142,7 +142,7 @@ pub fn resolve(
     };
 
     let sync_interval = if s3.is_some() {
-        match parse_seconds(&src, "WH_S3_SYNC_INTERVAL", &mut errors).unwrap_or(3600) {
+        match parse_seconds(&src, "VH_S3_SYNC_INTERVAL", &mut errors).unwrap_or(3600) {
             0 => None,
             secs => Some(Duration::from_secs(secs)),
         }
@@ -150,23 +150,23 @@ pub fn resolve(
         None
     };
 
-    let enabled = parse_bool(&src, "WH_BACKUP_ENABLED", &mut errors).unwrap_or(false);
-    let restore = parse_bool(&src, "WH_BACKUP_RESTORE", &mut errors).unwrap_or(false);
-    let adopt = parse_bool(&src, "WH_BACKUP_ADOPT", &mut errors).unwrap_or(false);
+    let enabled = parse_bool(&src, "VH_BACKUP_ENABLED", &mut errors).unwrap_or(false);
+    let restore = parse_bool(&src, "VH_BACKUP_RESTORE", &mut errors).unwrap_or(false);
+    let adopt = parse_bool(&src, "VH_BACKUP_ADOPT", &mut errors).unwrap_or(false);
     let interval = Duration::from_secs(
-        parse_seconds(&src, "WH_BACKUP_INTERVAL", &mut errors).unwrap_or(21_600),
+        parse_seconds(&src, "VH_BACKUP_INTERVAL", &mut errors).unwrap_or(21_600),
     );
-    let keep = parse_count(&src, "WH_BACKUP_KEEP", &mut errors).unwrap_or(3) as u32;
+    let keep = parse_count(&src, "VH_BACKUP_KEEP", &mut errors).unwrap_or(3) as u32;
     if s3.is_none() {
         for (flag, name) in [
-            (enabled, "WH_BACKUP_ENABLED"),
-            (restore, "WH_BACKUP_RESTORE"),
-            (adopt, "WH_BACKUP_ADOPT"),
+            (enabled, "VH_BACKUP_ENABLED"),
+            (restore, "VH_BACKUP_RESTORE"),
+            (adopt, "VH_BACKUP_ADOPT"),
         ] {
             if flag {
                 errors.push(ConfigError::new(
                     name,
-                    "requires S3 configuration (WH_S3_*)",
+                    "requires S3 configuration (VH_S3_*)",
                 ));
             }
         }

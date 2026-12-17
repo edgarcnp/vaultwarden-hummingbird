@@ -89,7 +89,7 @@ fn process_env() -> Result<Vec<(String, String)>, PlanError> {
         let Some(key) = key.to_str() else {
             continue;
         };
-        if !key.starts_with("WH_") && !key.starts_with("VAULTWARDEN_") {
+        if !key.starts_with("VH_") && !key.starts_with("VAULTWARDEN_") {
             continue;
         }
         let value = value
@@ -121,13 +121,13 @@ fn validate_runtime(settings: &Settings) -> Vec<String> {
         if let Ok(meta) = std::fs::symlink_metadata(&state_file)
             && (!meta.file_type().is_file() || meta.file_type().is_symlink())
         {
-            errors.push("WH_TAILSCALE_STATE: state file path is not a regular file".into());
+            errors.push("VH_TAILSCALE_STATE: state file path is not a regular file".into());
         }
     }
     let has_identity = ts.state() == NodeStateMode::File && state_has_identity(&state_file);
     if !has_identity && ts.authkey().is_none() && settings.s3().is_none() {
         errors.push(
-            "WH_TAILSCALE_AUTHKEY: no identity source: set an auth key, keep a valid local Tailscale state file, or configure S3 state sync".into(),
+            "VH_TAILSCALE_AUTHKEY: no identity source: set an auth key, keep a valid local Tailscale state file, or configure S3 state sync".into(),
         );
     }
     if let Some(s3) = settings.s3()
@@ -139,10 +139,10 @@ fn validate_runtime(settings: &Settings) -> Vec<String> {
                     .windows(b"-----BEGIN CERTIFICATE-----".len())
                     .any(|window| window == b"-----BEGIN CERTIFICATE-----")
                 {
-                    errors.push("WH_S3_CA_FILE: file does not contain a PEM certificate".into());
+                    errors.push("VH_S3_CA_FILE: file does not contain a PEM certificate".into());
                 }
             }
-            Err(e) => errors.push(format!("WH_S3_CA_FILE: cannot read CA bundle: {e}")),
+            Err(e) => errors.push(format!("VH_S3_CA_FILE: cannot read CA bundle: {e}")),
         }
     }
     errors

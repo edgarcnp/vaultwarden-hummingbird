@@ -2,7 +2,7 @@
 
 The root Cargo workspace (`wh-domain`, `wh-platform`, `wh-app`,
 `wh-supervisor`) is a clean-slate replacement for the legacy `supervisor/`
-implementation. It has new `WH_*` configuration, a fixed layout, and new
+implementation. It has new `VH_*` configuration, a fixed layout, and new
 bucket/local sidecar formats. Legacy keys, bucket layouts, and sidecars are
 not read. Plan a cutover to a fresh bucket prefix or bucket.
 
@@ -37,7 +37,7 @@ files, entries over 1 GiB, and files that change while being hashed.
 ## Configuration
 
 Sources are the fixed env file `/state/control/env` (optional) and the
-process environment; process environment wins. Only `WH_*` and
+process environment; process environment wins. Only `VH_*` and
 `VAULTWARDEN_*` process variables are considered by the supervisor loader.
 
 The env file is strict:
@@ -45,11 +45,11 @@ The env file is strict:
 - `KEY=VALUE` lines, full-line `#` comments only, no variable expansion,
   no quoting semantics, and no inline comments;
 - duplicate keys, control characters, invalid identifiers, unknown
-  namespaces, and unknown `WH_*` keys refuse boot;
-- `WH_SINGLE_UID` is process-environment only; putting it in the file
+  namespaces, and unknown `VH_*` keys refuse boot;
+- `VH_SINGLE_UID` is process-environment only; putting it in the file
   refuses boot.
 
-Empty `WH_*` values count as unset, so the file/default applies. Empty
+Empty `VH_*` values count as unset, so the file/default applies. Empty
 `VAULTWARDEN_*` values remove the variable from the inherited file value
 when overridden by the process environment.
 
@@ -57,39 +57,39 @@ when overridden by the process environment.
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `WH_GATE_PORT` | `8080` | Public health-gate port, 1-65535. |
-| `WH_VAULT_PORT` | gate port + 1 | Loopback vault port; must differ from gate port. |
-| `WH_SINGLE_UID` | `false` | Process env only; requires userspace mode; runs children without dropping uid/gid. |
-| `WH_TAILSCALE_AUTHKEY` | none | Secret auth key for first join. |
-| `WH_TAILSCALE_HOSTNAME` | `vaultwarden-hummingbird` | DNS label. |
-| `WH_TAILSCALE_SERVE` | `true` | Publish the vault through `tailscale serve`. |
-| `WH_TAILSCALE_SERVICE` | none | Optional `svc:<name>`; otherwise `serve --bg`. |
-| `WH_TAILSCALE_STATE` | `file` | `file` or `memory`. `memory` passes `mem:` to tailscaled. |
-| `WH_TAILSCALE_USERSPACE` | `true` | Adds `--tun=userspace-networking` when true. |
+| `VH_GATE_PORT` | `8080` | Public health-gate port, 1-65535. |
+| `VH_VAULT_PORT` | gate port + 1 | Loopback vault port; must differ from gate port. |
+| `VH_SINGLE_UID` | `false` | Process env only; requires userspace mode; runs children without dropping uid/gid. |
+| `VH_TAILSCALE_AUTHKEY` | none | Secret auth key for first join. |
+| `VH_TAILSCALE_HOSTNAME` | `vaultwarden-hummingbird` | DNS label. |
+| `VH_TAILSCALE_SERVE` | `true` | Publish the vault through `tailscale serve`. |
+| `VH_TAILSCALE_SERVICE` | none | Optional `svc:<name>`; otherwise `serve --bg`. |
+| `VH_TAILSCALE_STATE` | `file` | `file` or `memory`. `memory` passes `mem:` to tailscaled. |
+| `VH_TAILSCALE_USERSPACE` | `true` | Adds `--tun=userspace-networking` when true. |
 
 Boot requires an identity source: a readable local identity file with a
 non-empty `_machinekey` when state mode is `file`, a
-`WH_TAILSCALE_AUTHKEY`, or S3 configuration. In `file` mode, an existing
+`VH_TAILSCALE_AUTHKEY`, or S3 configuration. In `file` mode, an existing
 state path that is a symlink or not a regular file fails validation.
 
 ### S3 keys
 
-Any non-empty `WH_S3_*` key activates S3 configuration and therefore
-requires `WH_S3_ENDPOINT`, `WH_S3_BUCKET`, `WH_S3_ACCESS_KEY`, and
-`WH_S3_SECRET_KEY`.
+Any non-empty `VH_S3_*` key activates S3 configuration and therefore
+requires `VH_S3_ENDPOINT`, `VH_S3_BUCKET`, `VH_S3_ACCESS_KEY`, and
+`VH_S3_SECRET_KEY`.
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `WH_S3_ENDPOINT` | required | Origin only: `https://host[:port]` (or `http://` only for loopback or with `WH_S3_ALLOW_HTTP=true`). No path, query, fragment, or userinfo. |
-| `WH_S3_BUCKET` | required | 3-63 char S3 bucket name; bucket must already exist. |
-| `WH_S3_PREFIX` | empty | Optional slash-separated key prefix; no leading/trailing slash, no dot components. |
-| `WH_S3_ACCESS_KEY` | required | Secret; redacted from Debug output. |
-| `WH_S3_SECRET_KEY` | required | Secret; redacted from Debug output. |
-| `WH_S3_REGION` | `auto` | SigV4 region token. |
-| `WH_S3_PATH_STYLE` | `true` | `true` = `host/bucket/key`, `false` = virtual-host `bucket.host/key` (DNS hosts only). |
-| `WH_S3_ALLOW_HTTP` | `false` | Permits plaintext HTTP to a non-loopback endpoint. |
-| `WH_S3_CA_FILE` | none | Absolute path inside `/state/control`, regular file, PEM certificate bundle (max 1 MiB). Replaces the built-in root store; include the full chain the endpoint presents. |
-| `WH_S3_SYNC_INTERVAL` | `3600` | Seconds between periodic state pushes; `0` disables periodic pushes. |
+| `VH_S3_ENDPOINT` | required | Origin only: `https://host[:port]` (or `http://` only for loopback or with `VH_S3_ALLOW_HTTP=true`). No path, query, fragment, or userinfo. |
+| `VH_S3_BUCKET` | required | 3-63 char S3 bucket name; bucket must already exist. |
+| `VH_S3_PREFIX` | empty | Optional slash-separated key prefix; no leading/trailing slash, no dot components. |
+| `VH_S3_ACCESS_KEY` | required | Secret; redacted from Debug output. |
+| `VH_S3_SECRET_KEY` | required | Secret; redacted from Debug output. |
+| `VH_S3_REGION` | `auto` | SigV4 region token. |
+| `VH_S3_PATH_STYLE` | `true` | `true` = `host/bucket/key`, `false` = virtual-host `bucket.host/key` (DNS hosts only). |
+| `VH_S3_ALLOW_HTTP` | `false` | Permits plaintext HTTP to a non-loopback endpoint. |
+| `VH_S3_CA_FILE` | none | Absolute path inside `/state/control`, regular file, PEM certificate bundle (max 1 MiB). Replaces the built-in root store; include the full chain the endpoint presents. |
+| `VH_S3_SYNC_INTERVAL` | `3600` | Seconds between periodic state pushes; `0` disables periodic pushes. |
 
 TLS verification is never disabled. A custom CA bundle replaces, rather than
 adds to, the built-in roots. The client uses rustls with the `ring` provider
@@ -100,16 +100,16 @@ bucket.
 
 ### Backup keys
 
-`WH_BACKUP_ENABLED`, `WH_BACKUP_RESTORE`, and `WH_BACKUP_ADOPT` require
+`VH_BACKUP_ENABLED`, `VH_BACKUP_RESTORE`, and `VH_BACKUP_ADOPT` require
 S3 configuration.
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `WH_BACKUP_ENABLED` | `false` | Enable periodic SQLite dumps to S3. |
-| `WH_BACKUP_INTERVAL` | `21600` | Seconds between dumps, 1-604800. |
-| `WH_BACKUP_KEEP` | `3` | Dumps retained, 1-1000. |
-| `WH_BACKUP_RESTORE` | `false` | Restore newest usable dump into an empty database at boot. |
-| `WH_BACKUP_ADOPT` | `false` | Adopt the bucket's newest generation for a non-empty database (one-boot remedy for moving/rebuilding a volume). |
+| `VH_BACKUP_ENABLED` | `false` | Enable periodic SQLite dumps to S3. |
+| `VH_BACKUP_INTERVAL` | `21600` | Seconds between dumps, 1-604800. |
+| `VH_BACKUP_KEEP` | `3` | Dumps retained, 1-1000. |
+| `VH_BACKUP_RESTORE` | `false` | Restore newest usable dump into an empty database at boot. |
+| `VH_BACKUP_ADOPT` | `false` | Adopt the bucket's newest generation for a non-empty database (one-boot remedy for moving/rebuilding a volume). |
 
 ### Vaultwarden variables
 
@@ -120,7 +120,7 @@ starting with a letter. The supervisor pins or reserves `DATA_FOLDER`,
 `DATABASE_URL`, `PATH`, `ROCKET_ADDRESS`, `ROCKET_PORT`,
 `WEB_VAULT_ENABLED`, `WEB_VAULT_FOLDER`, and `LD_*`; attempting to set
 those through `VAULTWARDEN_*` refuses boot. At spawn it pins
-`ROCKET_ADDRESS=127.0.0.1`, `ROCKET_PORT=<WH_VAULT_PORT>`,
+`ROCKET_ADDRESS=127.0.0.1`, `ROCKET_PORT=<VH_VAULT_PORT>`,
 `DATA_FOLDER=/data`, and `WEB_VAULT_FOLDER=/web-vault`; it sets
 `WEB_VAULT_ENABLED=false` when `/web-vault/index.html` is absent. Child
 baseline environment is limited to proxy variables, `SSL_CERT_FILE`,
@@ -208,7 +208,7 @@ manifest entries. A repair entry forces re-upload on the next push. There is
 no local hash cache: every push hashes the allowlisted local files.
 
 The backup lineage guard refuses pushes when local lineage is unknown or
-older than the bucket's latest generation. Use `WH_BACKUP_ADOPT=true` for
+older than the bucket's latest generation. Use `VH_BACKUP_ADOPT=true` for
 one boot after moving a volume or switching to a bucket/prefix that already
 contains new-format backups.
 
@@ -245,11 +245,11 @@ No legacy compatibility is provided:
 
 - Old `SUPERVISOR_*` and `TAILSCALE_*` keys, `SUPERVISOR_ENV_FILE`, the
   `/state/.env` path, dotenv quoting/`$VAR` expansion, and the old
-  `SUPERVISOR_S3_REMOTE` remote syntax are gone. Use `WH_*` keys and
+  `SUPERVISOR_S3_REMOTE` remote syntax are gone. Use `VH_*` keys and
   `/state/control/env`. `SUPERVISOR_DB_BACKUP*` maps to
-  `WH_BACKUP_*`; `SUPERVISOR_S3_*` maps to `WH_S3_*`;
-  `TAILSCALE_*` generally maps to `WH_TAILSCALE_*`, except
-  `TAILSCALE_STATE_FILE=mem:` becomes `WH_TAILSCALE_STATE=memory`, the
+  `VH_BACKUP_*`; `SUPERVISOR_S3_*` maps to `VH_S3_*`;
+  `TAILSCALE_*` generally maps to `VH_TAILSCALE_*`, except
+  `TAILSCALE_STATE_FILE=mem:` becomes `VH_TAILSCALE_STATE=memory`, the
   file path is fixed, and `TAILSCALE_SOCKET` is removed.
 - Old sync `v1` manifests, old tombstones, `objects/<path>/<sha256>`,
   legacy `P/<path>` objects, old `P/db/manifest` (`v1`/`v2`), old
@@ -266,9 +266,9 @@ No legacy compatibility is provided:
   accepted.
 
 Suggested cutover: stop the old container; copy local data into the new fixed
-layout; adapt the env file; point `WH_S3_*` at a fresh prefix; start with
-`WH_BACKUP_ENABLED=true` and watch the first dump/push; if backing up an
-already populated bucket of new-format backups, use `WH_BACKUP_ADOPT=true`
+layout; adapt the env file; point `VH_S3_*` at a fresh prefix; start with
+`VH_BACKUP_ENABLED=true` and watch the first dump/push; if backing up an
+already populated bucket of new-format backups, use `VH_BACKUP_ADOPT=true`
 once; run `wh-supervisor --healthcheck` and verify logs.
 
 ## Production assumptions and known gaps
@@ -279,7 +279,7 @@ once; run `wh-supervisor --healthcheck` and verify logs.
   to read supervisor-owned state for sync). The new layout preparation only
   sets modes; it does not chown directories or join supplementary groups.
   Multi-uid production packaging and real-process verification remain open.
-  `WH_SINGLE_UID=true` avoids credential changes but puts the vault in the
+  `VH_SINGLE_UID=true` avoids credential changes but puts the vault in the
   supervisor uid, so the platform/file permissions must keep
   `/state/control/env` and `/state/control` private from untrusted code.
 - S3 object uploads are whole-request streaming (no multipart uploads), and

@@ -43,13 +43,13 @@ fn layout(root: &std::path::Path) -> Layout {
 fn settings_for(layout: &Layout) -> Settings {
     let pairs = vec![
         (
-            "WH_S3_ENDPOINT".to_string(),
+            "VH_S3_ENDPOINT".to_string(),
             "https://s3.example.test".to_string(),
         ),
-        ("WH_S3_BUCKET".to_string(), "vault-bucket".to_string()),
-        ("WH_S3_PREFIX".to_string(), "team".to_string()),
-        ("WH_S3_ACCESS_KEY".to_string(), "AKIA".to_string()),
-        ("WH_S3_SECRET_KEY".to_string(), "secret".to_string()),
+        ("VH_S3_BUCKET".to_string(), "vault-bucket".to_string()),
+        ("VH_S3_PREFIX".to_string(), "team".to_string()),
+        ("VH_S3_ACCESS_KEY".to_string(), "AKIA".to_string()),
+        ("VH_S3_SECRET_KEY".to_string(), "secret".to_string()),
     ];
     let settings = resolve(&pairs, &[], layout.clone()).expect("config");
     // Make backup flags irrelevant; sync is enabled because S3 is configured.

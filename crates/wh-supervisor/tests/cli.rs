@@ -44,7 +44,7 @@ fn non_utf8_argument_exits_2() {
 #[test]
 fn boot_exits_1_on_invalid_configuration_before_touching_the_layout() {
     let out = binary()
-        .env("WH_TAILSCALE_STATE", "memory")
+        .env("VH_TAILSCALE_STATE", "memory")
         .output()
         .expect("run supervisor binary");
     assert_eq!(out.status.code(), Some(1));
@@ -53,19 +53,19 @@ fn boot_exits_1_on_invalid_configuration_before_touching_the_layout() {
         stderr.contains("configuration could not be resolved"),
         "{stderr}"
     );
-    assert!(stderr.contains("WH_TAILSCALE_AUTHKEY"), "{stderr}");
+    assert!(stderr.contains("VH_TAILSCALE_AUTHKEY"), "{stderr}");
 }
 
 #[test]
 fn healthcheck_exits_1_when_configuration_cannot_be_resolved() {
     let out = binary()
-        .env("WH_TAILSCALE_STATE", "memory")
+        .env("VH_TAILSCALE_STATE", "memory")
         .arg("--healthcheck")
         .output()
         .expect("run healthcheck");
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("WH_TAILSCALE_AUTHKEY"), "{stderr}");
+    assert!(stderr.contains("VH_TAILSCALE_AUTHKEY"), "{stderr}");
 }
 
 #[test]
@@ -83,10 +83,10 @@ fn healthcheck_exits_0_when_gate_answers_2xx() {
         }
     });
     let out = binary()
-        .env("WH_TAILSCALE_STATE", "memory")
-        .env("WH_TAILSCALE_AUTHKEY", "test-auth-key")
-        .env("WH_GATE_PORT", port.to_string())
-        .env("WH_VAULT_PORT", vault_port.to_string())
+        .env("VH_TAILSCALE_STATE", "memory")
+        .env("VH_TAILSCALE_AUTHKEY", "test-auth-key")
+        .env("VH_GATE_PORT", port.to_string())
+        .env("VH_VAULT_PORT", vault_port.to_string())
         .arg("--healthcheck")
         .output()
         .expect("run healthcheck");
@@ -114,10 +114,10 @@ fn healthcheck_gives_up_with_exit_1_when_gate_keeps_answering_503() {
     });
     let start = Instant::now();
     let out = binary()
-        .env("WH_TAILSCALE_STATE", "memory")
-        .env("WH_TAILSCALE_AUTHKEY", "test-auth-key")
-        .env("WH_GATE_PORT", port.to_string())
-        .env("WH_VAULT_PORT", vault_port.to_string())
+        .env("VH_TAILSCALE_STATE", "memory")
+        .env("VH_TAILSCALE_AUTHKEY", "test-auth-key")
+        .env("VH_GATE_PORT", port.to_string())
+        .env("VH_VAULT_PORT", vault_port.to_string())
         .arg("--healthcheck")
         .output()
         .expect("run healthcheck");

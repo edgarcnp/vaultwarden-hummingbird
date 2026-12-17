@@ -268,11 +268,11 @@ fn free_port() -> u16 {
 
 fn base_pairs(gate: u16, vault: u16, serve: bool) -> Vec<(String, String)> {
     vec![
-        ("WH_TAILSCALE_AUTHKEY".to_string(), "tskey-test".to_string()),
-        ("WH_SINGLE_UID".to_string(), "true".to_string()),
-        ("WH_GATE_PORT".to_string(), gate.to_string()),
-        ("WH_VAULT_PORT".to_string(), vault.to_string()),
-        ("WH_TAILSCALE_SERVE".to_string(), serve.to_string()),
+        ("VH_TAILSCALE_AUTHKEY".to_string(), "tskey-test".to_string()),
+        ("VH_SINGLE_UID".to_string(), "true".to_string()),
+        ("VH_GATE_PORT".to_string(), gate.to_string()),
+        ("VH_VAULT_PORT".to_string(), vault.to_string()),
+        ("VH_TAILSCALE_SERVE".to_string(), serve.to_string()),
     ]
 }
 
@@ -445,12 +445,12 @@ fn final_persist_dumps_database_then_pushes_state() {
     let vault = free_port();
     let mut pairs = base_pairs(gate, vault, false);
     pairs.extend([
-        ("WH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
-        ("WH_S3_BUCKET".into(), "bucket".into()),
-        ("WH_S3_PREFIX".into(), "team".into()),
-        ("WH_S3_ACCESS_KEY".into(), "AKIA".into()),
-        ("WH_S3_SECRET_KEY".into(), "secret".into()),
-        ("WH_BACKUP_ENABLED".into(), "true".into()),
+        ("VH_S3_ENDPOINT".into(), "https://s3.example.test".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+        ("VH_BACKUP_ENABLED".into(), "true".into()),
     ]);
     let cfg = settings(&l, pairs);
     let store = Arc::new(MemoryObjectStore::default());

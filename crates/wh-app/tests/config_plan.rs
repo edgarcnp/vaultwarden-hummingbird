@@ -28,16 +28,16 @@ fn pair(k: &str, v: &str) -> (String, String) {
 }
 
 fn auth() -> (String, String) {
-    pair("WH_TAILSCALE_AUTHKEY", "tskey-test")
+    pair("VH_TAILSCALE_AUTHKEY", "tskey-test")
 }
 
 fn s3_pairs() -> Vec<(String, String)> {
     vec![
-        pair("WH_S3_ENDPOINT", "https://s3.example.test"),
-        pair("WH_S3_BUCKET", "vault-bucket"),
-        pair("WH_S3_PREFIX", "team"),
-        pair("WH_S3_ACCESS_KEY", "AKIA"),
-        pair("WH_S3_SECRET_KEY", "secret"),
+        pair("VH_S3_ENDPOINT", "https://s3.example.test"),
+        pair("VH_S3_BUCKET", "vault-bucket"),
+        pair("VH_S3_PREFIX", "team"),
+        pair("VH_S3_ACCESS_KEY", "AKIA"),
+        pair("VH_S3_SECRET_KEY", "secret"),
     ]
 }
 
@@ -63,9 +63,9 @@ fn loads_fixed_env_file_with_process_env_precedence() {
     let l = layout(&root);
     write_env_file(
         &l,
-        "# comment\nWH_GATE_PORT=9090\nWH_TAILSCALE_AUTHKEY=filekey\nVAULTWARDEN_DOMAIN=vault.example\nVAULTWARDEN_SIGNUPS_ALLOWED=false\n",
+        "# comment\nVH_GATE_PORT=9090\nVH_TAILSCALE_AUTHKEY=filekey\nVAULTWARDEN_DOMAIN=vault.example\nVAULTWARDEN_SIGNUPS_ALLOWED=false\n",
     );
-    let env = vec![pair("WH_GATE_PORT", "9100")];
+    let env = vec![pair("VH_GATE_PORT", "9100")];
     let plan = load_with(&l, &env).expect("plan");
     let s = plan.settings();
     assert_eq!(s.gate_port(), 9100);
@@ -92,7 +92,7 @@ fn missing_env_file_is_allowed_but_symlinked_file_is_refused() {
     assert_eq!(plan.settings().gate_port(), 8080);
 
     let outside = root.join("outside.env");
-    std::fs::write(&outside, "WH_GATE_PORT=9999\n").unwrap();
+    std::fs::write(&outside, "VH_GATE_PORT=9999\n").unwrap();
     std::fs::create_dir_all(l.control_dir()).unwrap();
     std::os::unix::fs::symlink(&outside, l.env_file()).unwrap();
     assert!(matches!(load_with(&l, &env), Err(PlanError::EnvFile(_))));
@@ -104,7 +104,7 @@ fn strict_env_file_errors_are_reported_with_lines_or_keys() {
     let root = scratch("strict");
     let l = layout(&root);
     let env = vec![auth()];
-    write_env_file(&l, "WH_GATE_PORT=8080\nWH_GATE_PORT=8081\n");
+    write_env_file(&l, "VH_GATE_PORT=8080\nVH_GATE_PORT=8081\n");
     match load_with(&l, &env) {
         Err(PlanError::Parse(errors)) => {
             assert_eq!(errors.len(), 1);
@@ -112,15 +112,15 @@ fn strict_env_file_errors_are_reported_with_lines_or_keys() {
         }
         other => panic!("expected parse error, got {other:?}"),
     }
-    write_env_file(&l, "WH_SINGLE_UID=true\n");
+    write_env_file(&l, "VH_SINGLE_UID=true\n");
     match load_with(&l, &env) {
         Err(PlanError::Resolve(errors)) => assert!(
-            errors.iter().any(|e| e.key() == "WH_SINGLE_UID"),
+            errors.iter().any(|e| e.key() == "VH_SINGLE_UID"),
             "{errors:?}"
         ),
         other => panic!("expected resolve error, got {other:?}"),
     }
-    write_env_file(&l, "WH_UNKNOWN_KEY=x\n");
+    write_env_file(&l, "VH_UNKNOWN_KEY=x\n");
     assert!(matches!(load_with(&l, &env), Err(PlanError::Resolve(_))));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -153,7 +153,7 @@ fn runtime_requires_an_identity_source_and_accepts_real_state_or_authkey() {
         NodeStateMode::File
     );
     // But explicit memory state has no persisted local identity.
-    pairs.push(pair("WH_TAILSCALE_STATE", "memory"));
+    pairs.push(pair("VH_TAILSCALE_STATE", "memory"));
     assert!(
         load_with(&l, &pairs).is_ok(),
         "sync restores state? {pairs:?}"
@@ -166,7 +166,7 @@ fn memory_state_without_authkey_or_sync_is_refused() {
     let root = scratch("memstate");
     let l = layout(&root);
     write_identity(&l);
-    let pairs = vec![pair("WH_TAILSCALE_STATE", "memory")];
+    let pairs = vec![pair("VH_TAILSCALE_STATE", "memory")];
     assert!(
         matches!(load_with(&l, &pairs), Err(PlanError::Runtime(_))),
         "in-memory state cannot borrow the file identity"
@@ -184,7 +184,7 @@ fn ca_file_is_verified_at_runtime_and_must_be_a_readable_pem() {
     let ca = l.control_dir().join("ca.pem");
     let mut pairs = s3_pairs();
     pairs.push(auth());
-    pairs.push(pair("WH_S3_CA_FILE", ca.to_str().unwrap()));
+    pairs.push(pair("VH_S3_CA_FILE", ca.to_str().unwrap()));
     assert!(
         matches!(load_with(&l, &pairs), Err(PlanError::Runtime(_))),
         "missing CA must fail"
@@ -200,8 +200,8 @@ fn ca_file_is_verified_at_runtime_and_must_be_a_readable_pem() {
     assert!(load_with(&l, &pairs).is_ok());
     let link = l.control_dir().join("ca-link.pem");
     std::os::unix::fs::symlink(&ca, &link).unwrap();
-    pairs.retain(|(k, _)| k != "WH_S3_CA_FILE");
-    pairs.push(pair("WH_S3_CA_FILE", link.to_str().unwrap()));
+    pairs.retain(|(k, _)| k != "VH_S3_CA_FILE");
+    pairs.push(pair("VH_S3_CA_FILE", link.to_str().unwrap()));
     assert!(matches!(load_with(&l, &pairs), Err(PlanError::Runtime(_))));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -212,10 +212,10 @@ fn production_load_reads_process_environment_without_needing_env_file() {
     let l = layout(&root);
     // No env file and no env keys: authkey requirement should fail deterministically.
     // SAFETY: test is single-threaded with respect to this variable and no other
-    // test reads WH_TAILSCALE_AUTHKEY from the process env.
-    unsafe { std::env::set_var("WH_TAILSCALE_AUTHKEY", "tskey-process") };
+    // test reads VH_TAILSCALE_AUTHKEY from the process env.
+    unsafe { std::env::set_var("VH_TAILSCALE_AUTHKEY", "tskey-process") };
     let result = load(&l);
-    unsafe { std::env::remove_var("WH_TAILSCALE_AUTHKEY") };
+    unsafe { std::env::remove_var("VH_TAILSCALE_AUTHKEY") };
     assert!(result.is_ok(), "{result:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

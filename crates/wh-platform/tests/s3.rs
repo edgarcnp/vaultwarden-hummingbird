@@ -195,12 +195,12 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
 
 fn store(server: &FakeS3) -> S3Store {
     let pairs = vec![
-        ("WH_S3_ENDPOINT".into(), format!("http://{}", server.addr)),
-        ("WH_S3_ALLOW_HTTP".into(), "true".into()),
-        ("WH_S3_BUCKET".into(), "bucket".into()),
-        ("WH_S3_PREFIX".into(), "team".into()),
-        ("WH_S3_ACCESS_KEY".into(), "AKIA".into()),
-        ("WH_S3_SECRET_KEY".into(), "secret".into()),
+        ("VH_S3_ENDPOINT".into(), format!("http://{}", server.addr)),
+        ("VH_S3_ALLOW_HTTP".into(), "true".into()),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
     ];
     let layout = Layout::new("/tmp/wh-s3-data", "/tmp/wh-s3-state");
     let settings = resolve(&pairs, &[], layout).expect("config");

@@ -25,10 +25,10 @@ fn errs(env_pairs: &[(&str, &str)], file_pairs: &[(&str, &str)]) -> Vec<ConfigEr
 
 fn full_s3() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("WH_S3_ENDPOINT", "https://s3.example.test"),
-        ("WH_S3_BUCKET", "vault-bucket"),
-        ("WH_S3_ACCESS_KEY", "AKIATEST"),
-        ("WH_S3_SECRET_KEY", "secret-test-key"),
+        ("VH_S3_ENDPOINT", "https://s3.example.test"),
+        ("VH_S3_BUCKET", "vault-bucket"),
+        ("VH_S3_ACCESS_KEY", "AKIATEST"),
+        ("VH_S3_SECRET_KEY", "secret-test-key"),
     ]
 }
 
@@ -49,7 +49,7 @@ fn schema_is_unique_sorted_and_complete_shape() {
     assert_eq!(original, names, "schema should stay sorted");
     for def in SCHEMA {
         assert!(!def.summary.is_empty(), "{} needs a summary", def.name);
-        assert!(def.name.starts_with("WH_"), "{}", def.name);
+        assert!(def.name.starts_with("VH_"), "{}", def.name);
         assert!(
             matches!(
                 def.kind,
@@ -70,18 +70,18 @@ fn schema_is_unique_sorted_and_complete_shape() {
             def.name
         );
     }
-    assert!(SCHEMA.iter().any(|k| k.name == "WH_SINGLE_UID"));
-    assert!(SCHEMA.iter().any(|k| k.name == "WH_S3_ENDPOINT"));
+    assert!(SCHEMA.iter().any(|k| k.name == "VH_SINGLE_UID"));
+    assert!(SCHEMA.iter().any(|k| k.name == "VH_S3_ENDPOINT"));
 }
 
 #[test]
 fn env_file_parser_is_strict_and_literal() {
-    let text = "\n# comment\n  WH_GATE_PORT = 9090  \nVAULTWARDEN_SIGNUPS_ALLOWED=false\nVAULTWARDEN_ADMIN_TOKEN=abc#def\n\nEMPTY=\n";
+    let text = "\n# comment\n  VH_GATE_PORT = 9090  \nVAULTWARDEN_SIGNUPS_ALLOWED=false\nVAULTWARDEN_ADMIN_TOKEN=abc#def\n\nEMPTY=\n";
     let parsed = parse_env_file(text).expect("parse");
     assert_eq!(
         parsed,
         vec![
-            ("WH_GATE_PORT".to_string(), "9090".to_string()),
+            ("VH_GATE_PORT".to_string(), "9090".to_string()),
             (
                 "VAULTWARDEN_SIGNUPS_ALLOWED".to_string(),
                 "false".to_string()
@@ -95,10 +95,10 @@ fn env_file_parser_is_strict_and_literal() {
 #[test]
 fn env_file_parser_rejects_malformed_lines_duplicates_and_control_chars() {
     for bad in [
-        "WH_GATE_PORT\n",
+        "VH_GATE_PORT\n",
         "=value\n",
-        "WH_GATE_PORT=a\nWH_GATE_PORT=b\n",
-        "WH_GATE_PORT=a\0b\n",
+        "VH_GATE_PORT=a\nVH_GATE_PORT=b\n",
+        "VH_GATE_PORT=a\0b\n",
         "bad key=value\n",
     ] {
         assert!(parse_env_file(bad).is_err(), "must reject {bad:?}");
@@ -139,16 +139,16 @@ fn defaults_apply_when_nothing_is_configured() {
 #[test]
 fn precedence_is_env_then_file_then_default() {
     let s = ok(
-        &[("WH_GATE_PORT", "9090")],
+        &[("VH_GATE_PORT", "9090")],
         &[
-            ("WH_GATE_PORT", "7000"),
-            ("WH_TAILSCALE_HOSTNAME", "vault-node"),
+            ("VH_GATE_PORT", "7000"),
+            ("VH_TAILSCALE_HOSTNAME", "vault-node"),
         ],
     );
     assert_eq!(s.gate_port(), 9090);
     assert_eq!(s.vault_port(), 9091);
     assert_eq!(s.tailscale().hostname(), "vault-node");
-    let s = ok(&[("WH_GATE_PORT", "")], &[("WH_GATE_PORT", "7000")]);
+    let s = ok(&[("VH_GATE_PORT", "")], &[("VH_GATE_PORT", "7000")]);
     assert_eq!(s.gate_port(), 7000);
 }
 
@@ -156,10 +156,10 @@ fn precedence_is_env_then_file_then_default() {
 fn invalid_values_are_collected_without_echoing_secrets() {
     let errors = errs(
         &[
-            ("WH_GATE_PORT", "not-a-port"),
-            ("WH_TAILSCALE_AUTHKEY", "tskey-supersecret"),
-            ("WH_TAILSCALE_SERVE", "definitely"),
-            ("WH_UNKNOWN_THING", "x"),
+            ("VH_GATE_PORT", "not-a-port"),
+            ("VH_TAILSCALE_AUTHKEY", "tskey-supersecret"),
+            ("VH_TAILSCALE_SERVE", "definitely"),
+            ("VH_UNKNOWN_THING", "x"),
         ],
         &[("BARE_KEY", "v")],
     );
@@ -169,9 +169,9 @@ fn invalid_values_are_collected_without_echoing_secrets() {
         .collect::<Vec<_>>()
         .join("\n");
     for key in [
-        "WH_GATE_PORT",
-        "WH_TAILSCALE_SERVE",
-        "WH_UNKNOWN_THING",
+        "VH_GATE_PORT",
+        "VH_TAILSCALE_SERVE",
+        "VH_UNKNOWN_THING",
         "BARE_KEY",
     ] {
         assert!(text.contains(key), "missing {key} in {text}");
@@ -183,11 +183,11 @@ fn invalid_values_are_collected_without_echoing_secrets() {
 fn secret_settings_are_redacted_in_debug() {
     let s = ok(
         &[
-            ("WH_TAILSCALE_AUTHKEY", "tskey-secret-value"),
-            ("WH_S3_ENDPOINT", "https://s3.example.test"),
-            ("WH_S3_BUCKET", "vault-bucket"),
-            ("WH_S3_ACCESS_KEY", "AKIAACCESS"),
-            ("WH_S3_SECRET_KEY", "super-secret-key"),
+            ("VH_TAILSCALE_AUTHKEY", "tskey-secret-value"),
+            ("VH_S3_ENDPOINT", "https://s3.example.test"),
+            ("VH_S3_BUCKET", "vault-bucket"),
+            ("VH_S3_ACCESS_KEY", "AKIAACCESS"),
+            ("VH_S3_SECRET_KEY", "super-secret-key"),
         ],
         &[],
     );
@@ -199,31 +199,31 @@ fn secret_settings_are_redacted_in_debug() {
 
 #[test]
 fn vault_port_derives_and_explicit_values_are_checked() {
-    let s = ok(&[("WH_GATE_PORT", "9000")], &[]);
+    let s = ok(&[("VH_GATE_PORT", "9000")], &[]);
     assert_eq!(s.vault_port(), 9001);
-    let s = ok(&[("WH_GATE_PORT", "9000"), ("WH_VAULT_PORT", "10000")], &[]);
+    let s = ok(&[("VH_GATE_PORT", "9000"), ("VH_VAULT_PORT", "10000")], &[]);
     assert_eq!(s.vault_port(), 10000);
-    let e = errs(&[("WH_GATE_PORT", "65535")], &[]);
+    let e = errs(&[("VH_GATE_PORT", "65535")], &[]);
     assert!(
         e.iter()
-            .any(|x| x.key() == "WH_GATE_PORT" || x.key() == "WH_VAULT_PORT")
+            .any(|x| x.key() == "VH_GATE_PORT" || x.key() == "VH_VAULT_PORT")
     );
-    let e = errs(&[("WH_GATE_PORT", "9000"), ("WH_VAULT_PORT", "9000")], &[]);
-    assert!(e.iter().any(|x| x.key() == "WH_VAULT_PORT"));
-    let e = errs(&[("WH_VAULT_PORT", "0")], &[]);
-    assert!(e.iter().any(|x| x.key() == "WH_VAULT_PORT"));
-    let e = errs(&[("WH_GATE_PORT", "0")], &[]);
-    assert!(e.iter().any(|x| x.key() == "WH_GATE_PORT"));
+    let e = errs(&[("VH_GATE_PORT", "9000"), ("VH_VAULT_PORT", "9000")], &[]);
+    assert!(e.iter().any(|x| x.key() == "VH_VAULT_PORT"));
+    let e = errs(&[("VH_VAULT_PORT", "0")], &[]);
+    assert!(e.iter().any(|x| x.key() == "VH_VAULT_PORT"));
+    let e = errs(&[("VH_GATE_PORT", "0")], &[]);
+    assert!(e.iter().any(|x| x.key() == "VH_GATE_PORT"));
 }
 
 #[test]
 fn tailscale_settings_validate_names_and_values() {
     let s = ok(
         &[
-            ("WH_TAILSCALE_HOSTNAME", "vault-01"),
-            ("WH_TAILSCALE_SERVICE", "svc:vault"),
-            ("WH_TAILSCALE_STATE", "memory"),
-            ("WH_TAILSCALE_SERVE", "false"),
+            ("VH_TAILSCALE_HOSTNAME", "vault-01"),
+            ("VH_TAILSCALE_SERVICE", "svc:vault"),
+            ("VH_TAILSCALE_STATE", "memory"),
+            ("VH_TAILSCALE_SERVE", "false"),
         ],
         &[],
     );
@@ -232,11 +232,11 @@ fn tailscale_settings_validate_names_and_values() {
     assert_eq!(s.tailscale().state(), NodeStateMode::Memory);
     assert!(!s.tailscale().serve());
     for (k, v) in [
-        ("WH_TAILSCALE_HOSTNAME", "-bad"),
-        ("WH_TAILSCALE_HOSTNAME", "has space"),
-        ("WH_TAILSCALE_HOSTNAME", "bad_underscore"),
-        ("WH_TAILSCALE_SERVICE", "bad service!"),
-        ("WH_TAILSCALE_STATE", "disk"),
+        ("VH_TAILSCALE_HOSTNAME", "-bad"),
+        ("VH_TAILSCALE_HOSTNAME", "has space"),
+        ("VH_TAILSCALE_HOSTNAME", "bad_underscore"),
+        ("VH_TAILSCALE_SERVICE", "bad service!"),
+        ("VH_TAILSCALE_STATE", "disk"),
     ] {
         let e = errs(&[(k, v)], &[]);
         assert!(e.iter().any(|x| x.key() == k), "{k}={v:?} not rejected");
@@ -245,33 +245,33 @@ fn tailscale_settings_validate_names_and_values() {
 
 #[test]
 fn single_uid_is_env_only_and_requires_userspace() {
-    let s = ok(&[("WH_SINGLE_UID", "true")], &[]);
+    let s = ok(&[("VH_SINGLE_UID", "true")], &[]);
     assert!(s.single_uid());
-    let e = errs(&[], &[("WH_SINGLE_UID", "true")]);
-    assert!(e.iter().any(|x| x.key() == "WH_SINGLE_UID"));
+    let e = errs(&[], &[("VH_SINGLE_UID", "true")]);
+    assert!(e.iter().any(|x| x.key() == "VH_SINGLE_UID"));
     let e = errs(
         &[
-            ("WH_SINGLE_UID", "true"),
-            ("WH_TAILSCALE_USERSPACE", "false"),
+            ("VH_SINGLE_UID", "true"),
+            ("VH_TAILSCALE_USERSPACE", "false"),
         ],
         &[],
     );
     assert!(
         e.iter()
-            .any(|x| x.key() == "WH_SINGLE_UID" || x.key() == "WH_TAILSCALE_USERSPACE")
+            .any(|x| x.key() == "VH_SINGLE_UID" || x.key() == "VH_TAILSCALE_USERSPACE")
     );
 }
 
 #[test]
 fn s3_settings_require_the_full_credential_set() {
-    let e = errs(&[("WH_S3_BUCKET", "vault-bucket")], &[]);
-    for key in ["WH_S3_ENDPOINT", "WH_S3_ACCESS_KEY", "WH_S3_SECRET_KEY"] {
+    let e = errs(&[("VH_S3_BUCKET", "vault-bucket")], &[]);
+    for key in ["VH_S3_ENDPOINT", "VH_S3_ACCESS_KEY", "VH_S3_SECRET_KEY"] {
         assert!(e.iter().any(|x| x.key() == key), "missing error for {key}");
     }
     let s = ok(
         &with_s3(&[
-            ("WH_S3_PREFIX", "team/vault"),
-            ("WH_S3_REGION", "us-east-1"),
+            ("VH_S3_PREFIX", "team/vault"),
+            ("VH_S3_REGION", "us-east-1"),
         ]),
         &[],
     );
@@ -288,29 +288,29 @@ fn s3_settings_require_the_full_credential_set() {
 #[test]
 fn s3_endpoint_bucket_prefix_and_region_are_allowlisted() {
     for (key, value) in [
-        ("WH_S3_ENDPOINT", "ftp://host"),
-        ("WH_S3_ENDPOINT", "https://user:pass@host"),
-        ("WH_S3_ENDPOINT", "https://host/path"),
-        ("WH_S3_ENDPOINT", "http://example.test"),
-        ("WH_S3_BUCKET", "UPPER"),
-        ("WH_S3_BUCKET", "ab"),
-        ("WH_S3_BUCKET", "bad_bucket"),
-        ("WH_S3_PREFIX", "/leading"),
-        ("WH_S3_PREFIX", "a/../b"),
-        ("WH_S3_REGION", "bad region"),
+        ("VH_S3_ENDPOINT", "ftp://host"),
+        ("VH_S3_ENDPOINT", "https://user:pass@host"),
+        ("VH_S3_ENDPOINT", "https://host/path"),
+        ("VH_S3_ENDPOINT", "http://example.test"),
+        ("VH_S3_BUCKET", "UPPER"),
+        ("VH_S3_BUCKET", "ab"),
+        ("VH_S3_BUCKET", "bad_bucket"),
+        ("VH_S3_PREFIX", "/leading"),
+        ("VH_S3_PREFIX", "a/../b"),
+        ("VH_S3_REGION", "bad region"),
     ] {
         let e = errs(&with_s3(&[(key, value)]), &[]);
         assert!(e.iter().any(|x| x.key() == key), "{key}={value} accepted");
     }
     let s = ok(
-        &with_s3(&[("WH_S3_ENDPOINT", "http://127.0.0.1:9000")]),
+        &with_s3(&[("VH_S3_ENDPOINT", "http://127.0.0.1:9000")]),
         &[],
     );
     assert_eq!(s.s3().expect("s3").endpoint(), "http://127.0.0.1:9000");
     let s = ok(
         &with_s3(&[
-            ("WH_S3_ENDPOINT", "http://internal.test"),
-            ("WH_S3_ALLOW_HTTP", "true"),
+            ("VH_S3_ENDPOINT", "http://internal.test"),
+            ("VH_S3_ALLOW_HTTP", "true"),
         ]),
         &[],
     );
@@ -320,7 +320,7 @@ fn s3_endpoint_bucket_prefix_and_region_are_allowlisted() {
 #[test]
 fn ca_file_must_live_in_the_control_directory() {
     let s = ok(
-        &with_s3(&[("WH_S3_CA_FILE", "/tmp/wh-cfg/state/control/ca.pem")]),
+        &with_s3(&[("VH_S3_CA_FILE", "/tmp/wh-cfg/state/control/ca.pem")]),
         &[],
     );
     assert_eq!(
@@ -333,9 +333,9 @@ fn ca_file_must_live_in_the_control_directory() {
         "/tmp/wh-cfg/state/control/../ca.pem",
         "control/ca.pem",
     ] {
-        let e = errs(&with_s3(&[("WH_S3_CA_FILE", bad)]), &[]);
+        let e = errs(&with_s3(&[("VH_S3_CA_FILE", bad)]), &[]);
         assert!(
-            e.iter().any(|x| x.key() == "WH_S3_CA_FILE"),
+            e.iter().any(|x| x.key() == "VH_S3_CA_FILE"),
             "{bad} accepted"
         );
     }
@@ -343,14 +343,14 @@ fn ca_file_must_live_in_the_control_directory() {
 
 #[test]
 fn sync_interval_accepts_zero_and_rejects_out_of_range() {
-    let s = ok(&with_s3(&[("WH_S3_SYNC_INTERVAL", "0")]), &[]);
+    let s = ok(&with_s3(&[("VH_S3_SYNC_INTERVAL", "0")]), &[]);
     assert_eq!(s.sync_interval(), None);
-    let s = ok(&with_s3(&[("WH_S3_SYNC_INTERVAL", "60")]), &[]);
+    let s = ok(&with_s3(&[("VH_S3_SYNC_INTERVAL", "60")]), &[]);
     assert_eq!(s.sync_interval(), Some(Duration::from_secs(60)));
     for bad in ["-1", "nope", "604801"] {
-        let e = errs(&with_s3(&[("WH_S3_SYNC_INTERVAL", bad)]), &[]);
+        let e = errs(&with_s3(&[("VH_S3_SYNC_INTERVAL", bad)]), &[]);
         assert!(
-            e.iter().any(|x| x.key() == "WH_S3_SYNC_INTERVAL"),
+            e.iter().any(|x| x.key() == "VH_S3_SYNC_INTERVAL"),
             "{bad} accepted"
         );
     }
@@ -358,12 +358,12 @@ fn sync_interval_accepts_zero_and_rejects_out_of_range() {
 
 #[test]
 fn backup_settings_require_s3_and_bounded_cadence() {
-    let e = errs(&[("WH_BACKUP_ENABLED", "true")], &[]);
+    let e = errs(&[("VH_BACKUP_ENABLED", "true")], &[]);
     assert!(
         e.iter()
-            .any(|x| x.key() == "WH_BACKUP_ENABLED" || x.key() == "WH_S3_ENDPOINT")
+            .any(|x| x.key() == "VH_BACKUP_ENABLED" || x.key() == "VH_S3_ENDPOINT")
     );
-    for key in ["WH_BACKUP_RESTORE", "WH_BACKUP_ADOPT"] {
+    for key in ["VH_BACKUP_RESTORE", "VH_BACKUP_ADOPT"] {
         let e = errs(&[(key, "true")], &[]);
         assert!(
             e.iter().any(|x| x.key() == key),
@@ -372,11 +372,11 @@ fn backup_settings_require_s3_and_bounded_cadence() {
     }
     let s = ok(
         &with_s3(&[
-            ("WH_BACKUP_ENABLED", "true"),
-            ("WH_BACKUP_INTERVAL", "3600"),
-            ("WH_BACKUP_KEEP", "10"),
-            ("WH_BACKUP_RESTORE", "true"),
-            ("WH_BACKUP_ADOPT", "true"),
+            ("VH_BACKUP_ENABLED", "true"),
+            ("VH_BACKUP_INTERVAL", "3600"),
+            ("VH_BACKUP_KEEP", "10"),
+            ("VH_BACKUP_RESTORE", "true"),
+            ("VH_BACKUP_ADOPT", "true"),
         ]),
         &[],
     );
@@ -387,16 +387,16 @@ fn backup_settings_require_s3_and_bounded_cadence() {
     assert!(b.restore());
     assert!(b.adopt());
     for (key, value) in [
-        ("WH_BACKUP_INTERVAL", "0"),
-        ("WH_BACKUP_INTERVAL", "604801"),
-        ("WH_BACKUP_KEEP", "0"),
-        ("WH_BACKUP_KEEP", "1001"),
+        ("VH_BACKUP_INTERVAL", "0"),
+        ("VH_BACKUP_INTERVAL", "604801"),
+        ("VH_BACKUP_KEEP", "0"),
+        ("VH_BACKUP_KEEP", "1001"),
     ] {
         let e = errs(&with_s3(&[(key, value)]), &[]);
         assert!(e.iter().any(|x| x.key() == key), "{key}={value} accepted");
     }
     let s = ok(
-        &with_s3(&[("WH_BACKUP_ENABLED", "true"), ("WH_BACKUP_KEEP", "1000")]),
+        &with_s3(&[("VH_BACKUP_ENABLED", "true"), ("VH_BACKUP_KEEP", "1000")]),
         &[],
     );
     assert_eq!(s.backup().keep(), 1000);
@@ -408,7 +408,7 @@ fn vault_env_strips_prefix_merges_and_rejects_reserved_or_bare_keys() {
         &[
             ("VAULTWARDEN_SIGNUPS_ALLOWED", "true"),
             ("VAULTWARDEN_SENDS_ALLOWED", ""),
-            ("WH_TAILSCALE_AUTHKEY", "tskey-secret"),
+            ("VH_TAILSCALE_AUTHKEY", "tskey-secret"),
             ("PATH", "/usr/bin"),
             ("RANDOM_VAR", "x"),
         ],
@@ -425,7 +425,7 @@ fn vault_env_strips_prefix_merges_and_rejects_reserved_or_bare_keys() {
             ("SIGNUPS_ALLOWED".to_string(), "true".to_string()),
         ]
     );
-    assert!(!s.vault_env().iter().any(|(k, _)| k.starts_with("WH_")));
+    assert!(!s.vault_env().iter().any(|(k, _)| k.starts_with("VH_")));
     for (key, value) in [
         ("VAULTWARDEN_LD_PRELOAD", "/tmp/evil.so"),
         ("VAULTWARDEN_ROCKET_PORT", "1"),

@@ -80,7 +80,7 @@ pub(crate) fn parse_endpoint(
     allow_http: bool,
     errors: &mut Vec<ConfigError>,
 ) -> Option<String> {
-    let key = "WH_S3_ENDPOINT";
+    let key = "VH_S3_ENDPOINT";
     let Some(raw) = src.raw(key) else {
         errors.push(ConfigError::new(key, "required when S3 is configured"));
         return None;
@@ -159,7 +159,7 @@ pub(crate) fn parse_endpoint(
     if scheme == "http" && !allow_http && !loopback {
         errors.push(ConfigError::new(
             key,
-            "plain HTTP requires WH_S3_ALLOW_HTTP=true",
+            "plain HTTP requires VH_S3_ALLOW_HTTP=true",
         ));
         return None;
     }
@@ -171,7 +171,7 @@ pub(crate) fn valid_port(port: &str) -> bool {
 }
 
 pub(crate) fn parse_bucket(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> Option<String> {
-    let key = "WH_S3_BUCKET";
+    let key = "VH_S3_BUCKET";
     let raw = src.raw(key)?;
     if raw.is_empty() {
         errors.push(ConfigError::new(key, "required when S3 is configured"));
@@ -198,7 +198,7 @@ pub(crate) fn parse_bucket(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> 
 }
 
 pub(crate) fn parse_prefix(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> Option<String> {
-    let key = "WH_S3_PREFIX";
+    let key = "VH_S3_PREFIX";
     let raw = src.raw(key)?;
     if raw.is_empty() {
         return Some(String::new());
@@ -224,7 +224,7 @@ pub(crate) fn parse_prefix(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> 
 }
 
 pub(crate) fn parse_region(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> Option<String> {
-    let key = "WH_S3_REGION";
+    let key = "VH_S3_REGION";
     let raw = src.raw(key).unwrap_or("auto");
     if raw.is_empty()
         || raw.len() > 64
@@ -241,7 +241,7 @@ pub(crate) fn parse_ca_file(
     layout: &Layout,
     errors: &mut Vec<ConfigError>,
 ) -> Option<PathBuf> {
-    let key = "WH_S3_CA_FILE";
+    let key = "VH_S3_CA_FILE";
     let raw = src.raw(key)?;
     if raw.is_empty() {
         return None;
