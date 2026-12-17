@@ -4,4 +4,3 @@ target
 compose.yaml
 .env
 .env.example
-CODEBASE-STUDY.md
