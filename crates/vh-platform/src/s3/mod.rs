@@ -221,6 +221,13 @@ impl S3Store {
 fn map_ureq(error: ureq::Error) -> StoreError {
     match error {
         ureq::Error::StatusCode(code) => status_error(code),
+        ureq::Error::Io(ref io)
+            if io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>()) =>
+        {
+            StoreError::Local(error.to_string())
+        }
         ureq::Error::Timeout(_)
         | ureq::Error::Io(_)
         | ureq::Error::HostNotFound

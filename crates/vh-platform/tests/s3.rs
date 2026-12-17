@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use sha2::{Digest, Sha256};
 
 use vh_domain::config::resolve;
 use vh_domain::content::ContentHash;
@@ -14,6 +18,13 @@ use vh_domain::time::{Clock, Timestamp};
 use vh_platform::s3::S3Store;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+const CA_PEM: &[u8] = include_bytes!("fixtures/tls/ca.pem");
+const OTHER_CA_PEM: &[u8] = include_bytes!("fixtures/tls/other_ca.pem");
+const SERVER_CERT_DER: &[u8] = include_bytes!("fixtures/tls/server_cert.der");
+const SERVER_KEY_DER: &[u8] = include_bytes!("fixtures/tls/server_key.der");
+const WRONG_HOST_CERT_DER: &[u8] = include_bytes!("fixtures/tls/wrong_host_cert.der");
+const WRONG_HOST_KEY_DER: &[u8] = include_bytes!("fixtures/tls/wrong_host_key.der");
 
 struct TestClock;
 
@@ -34,7 +45,8 @@ struct FakeS3 {
     fail_initiate_once: AtomicBool,
     deny_part_always: AtomicBool,
     requests: Mutex<RequestLog>,
-    addr: std::net::SocketAddr,
+    auth_errors: Mutex<Vec<String>>,
+    addr: SocketAddr,
 }
 
 impl FakeS3 {
@@ -49,6 +61,7 @@ impl FakeS3 {
             fail_initiate_once: AtomicBool::new(false),
             deny_part_always: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
+            auth_errors: Mutex::new(Vec::new()),
             addr,
         });
         let thread_server = Arc::clone(&server);
@@ -72,6 +85,135 @@ impl FakeS3 {
             .iter()
             .map(|(_, _, h)| h.get("authorization").cloned().unwrap_or_default())
             .collect()
+    }
+
+    fn auth_errors(&self) -> Vec<String> {
+        self.auth_errors.lock().unwrap().clone()
+    }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn test_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        block[..32].copy_from_slice(&digest);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= block[i];
+        opad[i] ^= block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn verify_sigv4(
+    method: &str,
+    target: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<(), String> {
+    let auth = headers
+        .get("authorization")
+        .ok_or_else(|| "missing authorization".to_string())?;
+    let rest = auth
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or_else(|| "wrong authorization scheme".to_string())?;
+    let mut credential = None;
+    let mut signed_headers = None;
+    let mut signature = None;
+    for part in rest.split(", ") {
+        if let Some(value) = part.strip_prefix("Credential=") {
+            credential = Some(value);
+        } else if let Some(value) = part.strip_prefix("SignedHeaders=") {
+            signed_headers = Some(value);
+        } else if let Some(value) = part.strip_prefix("Signature=") {
+            signature = Some(value);
+        }
+    }
+    let credential = credential.ok_or_else(|| "missing credential".to_string())?;
+    let credential_parts: Vec<&str> = credential.split('/').collect();
+    if credential_parts.len() != 5
+        || credential_parts[0] != "AKIA"
+        || credential_parts[2] != "auto"
+        || credential_parts[3] != "s3"
+        || credential_parts[4] != "aws4_request"
+    {
+        return Err(format!("invalid credential scope: {credential}"));
+    }
+    let date = credential_parts[1];
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid credential date: {date}"));
+    }
+    let signed_headers = signed_headers.ok_or_else(|| "missing signed headers".to_string())?;
+    if signed_headers != "host;x-amz-content-sha256;x-amz-date" {
+        return Err(format!("unexpected signed headers: {signed_headers}"));
+    }
+    let amz_date = headers
+        .get("x-amz-date")
+        .ok_or_else(|| "missing x-amz-date".to_string())?;
+    if amz_date.len() != 16 || &amz_date[..8] != date || !amz_date.ends_with('Z') {
+        return Err(format!("invalid x-amz-date: {amz_date}"));
+    }
+    let host = headers
+        .get("host")
+        .ok_or_else(|| "missing host".to_string())?;
+    let payload_hash = headers
+        .get("x-amz-content-sha256")
+        .ok_or_else(|| "missing content hash".to_string())?;
+    let actual_payload_hash = hex_lower(&Sha256::digest(body));
+    if payload_hash != &actual_payload_hash {
+        return Err(format!(
+            "payload hash mismatch: header {payload_hash}, actual {actual_payload_hash}"
+        ));
+    }
+    let (uri, query) = match target.split_once('?') {
+        Some((uri, query)) => (uri, query),
+        None => (target, ""),
+    };
+    let canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let canonical_request =
+        format!("{method}\n{uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/auto/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex_lower(&Sha256::digest(canonical_request.as_bytes()))
+    );
+    let mut key_material = Vec::from(b"AWS4".as_slice());
+    key_material.extend_from_slice(b"secret");
+    let k_date = test_hmac_sha256(&key_material, date.as_bytes());
+    let k_region = test_hmac_sha256(&k_date, b"auto");
+    let k_service = test_hmac_sha256(&k_region, b"s3");
+    let k_signing = test_hmac_sha256(&k_service, b"aws4_request");
+    let expected = hex_lower(&test_hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    match signature {
+        Some(got) if got == expected => Ok(()),
+        Some(got) => Err(format!(
+            "signature mismatch: got {got}, expected {expected}"
+        )),
+        None => Err("missing signature".to_string()),
     }
 }
 
@@ -211,6 +353,16 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
         .lock()
         .unwrap()
         .push((method.clone(), target.clone(), headers.clone()));
+
+    if let Err(err) = verify_sigv4(&method, &target, &headers, &body) {
+        server
+            .auth_errors
+            .lock()
+            .unwrap()
+            .push(format!("{method} {target}: {err}"));
+        reply(&mut stream, 403, "Forbidden", b"", false);
+        return Ok(());
+    }
 
     let (raw_path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
@@ -438,6 +590,22 @@ fn put_get_head_list_delete_round_trip_with_sigv4_headers() {
     s.delete_many(&["team/b/x".into(), "other/c".into()], &ctx())
         .unwrap();
     assert!(s.list("", &ctx()).unwrap().is_empty());
+    assert_eq!(server.auth_errors(), Vec::<String>::new());
+}
+
+#[test]
+fn sigv4_verifier_rejects_tampered_signature_and_body() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    assert!(s.list("", &ctx()).unwrap().is_empty());
+    let (method, target, headers) = server.requests.lock().unwrap()[0].clone();
+    assert!(verify_sigv4(&method, &target, &headers, b"").is_ok());
+    let mut tampered = headers.clone();
+    let auth = tampered.get_mut("authorization").unwrap();
+    let last = auth.pop().unwrap();
+    auth.push(if last == '0' { '1' } else { '0' });
+    assert!(verify_sigv4(&method, &target, &tampered, b"").is_err());
+    assert!(verify_sigv4(&method, &target, &headers, b"x").is_err());
 }
 
 #[test]
@@ -791,6 +959,154 @@ fn versioned_get_rejects_missing_etag_header() {
         matches!(&err, StoreError::Permanent(msg) if msg.contains("etag")),
         "got {err:?}"
     );
+}
+
+fn tls_config(cert_der: &'static [u8], key_der: &'static [u8]) -> Arc<ServerConfig> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let config = ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec())),
+        )
+        .unwrap();
+    Arc::new(config)
+}
+
+fn serve_tls(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            let Ok((tcp, _)) = listener.accept() else {
+                return;
+            };
+            if stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(connection) = ServerConnection::new(Arc::clone(&config)) else {
+                continue;
+            };
+            let mut tls = StreamOwned::new(connection, tcp);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut request_complete = false;
+            loop {
+                match tls.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            request_complete = true;
+                            break;
+                        }
+                        if request.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !request_complete {
+                continue;
+            }
+            let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = tls.write_all(head.as_bytes());
+            let _ = tls.write_all(body);
+            let _ = tls.flush();
+        }
+    });
+    (stop, handle)
+}
+
+fn stop_tls(addr: SocketAddr, stop: Arc<AtomicBool>, handle: std::thread::JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().expect("tls server thread");
+}
+
+fn tls_store(root: &Path, addr: SocketAddr, ca_pem: &[u8]) -> S3Store {
+    let layout = Layout::new(root.join("data"), root.join("state"));
+    std::fs::create_dir_all(layout.control_dir()).unwrap();
+    let ca = layout.control_dir().join("ca.pem");
+    std::fs::write(&ca, ca_pem).unwrap();
+    let pairs = vec![
+        ("VH_S3_ENDPOINT".into(), format!("https://{addr}")),
+        ("VH_S3_BUCKET".into(), "bucket".into()),
+        ("VH_S3_PREFIX".into(), "team".into()),
+        ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
+        ("VH_S3_SECRET_KEY".into(), "secret".into()),
+        ("VH_S3_CA_FILE".into(), ca.to_string_lossy().into_owned()),
+    ];
+    let settings = resolve(&pairs, &[], layout).expect("config");
+    S3Store::new(settings.s3().unwrap(), Arc::new(TestClock)).expect("store")
+}
+
+#[test]
+fn https_with_custom_ca_completes_a_request() {
+    let root = scratch("https-ok");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let s = tls_store(&root, addr, CA_PEM);
+    let (stop, server) = serve_tls(listener, tls_config(SERVER_CERT_DER, SERVER_KEY_DER));
+    let listed = s.list("", &ctx()).unwrap();
+    assert!(listed.is_empty());
+    stop_tls(addr, stop, server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn https_rejects_a_certificate_from_an_unknown_ca() {
+    let root = scratch("https-other-ca");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let s = tls_store(&root, addr, OTHER_CA_PEM);
+    let (stop, server) = serve_tls(listener, tls_config(SERVER_CERT_DER, SERVER_KEY_DER));
+    let err = s.list("", &ctx()).unwrap_err();
+    stop_tls(addr, stop, server);
+    match err {
+        StoreError::Local(ref why) => {
+            assert!(
+                why.contains("UnknownIssuer"),
+                "expected unknown-issuer error, got {why}"
+            );
+        }
+        other => panic!("expected TLS trust failure, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn https_rejects_a_certificate_for_the_wrong_host() {
+    let root = scratch("https-wrong-host");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let s = tls_store(&root, addr, CA_PEM);
+    let (stop, server) = serve_tls(
+        listener,
+        tls_config(WRONG_HOST_CERT_DER, WRONG_HOST_KEY_DER),
+    );
+    let err = s.list("", &ctx()).unwrap_err();
+    stop_tls(addr, stop, server);
+    match err {
+        StoreError::Local(ref why) => {
+            assert!(
+                why.contains("wrong.example"),
+                "expected hostname verification error, got {why}"
+            );
+        }
+        other => panic!("expected hostname verification failure, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn write_large_file(path: &std::path::Path, size: usize) -> ContentHash {
