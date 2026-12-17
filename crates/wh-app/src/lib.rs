@@ -1,1 +1,5 @@
-//! Application orchestration wiring domain policy to platform adapters.
+//! Application engines and orchestration for the supervisor.
+
+pub mod scan;
+pub mod sync_engine;
+mod sync_sidecars;
