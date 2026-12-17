@@ -15,16 +15,20 @@ values win over the file; empty values count as unset.
 | `VH_` | supervisor | Fixed schema; unknown `VH_*` keys refuse boot. |
 | `VAULTWARDEN_` | Vaultwarden | Prefix stripped before passing to the child; one namespace, one rule. |
 
-Legacy `SUPERVISOR_*`, `TAILSCALE_*`, and bare upstream names are refused.
-Supervisor and child plumbing (pinned names) cannot be set through
-`VAULTWARDEN_*`: `DATA_FOLDER`, `DATABASE_URL`, `PATH`, `ROCKET_ADDRESS`,
-`ROCKET_PORT`, `WEB_VAULT_ENABLED`, `WEB_VAULT_FOLDER`, and `LD_*`.
+In the env file, legacy `SUPERVISOR_*`, `TAILSCALE_*`, and bare upstream
+names are refused. Process environment is filtered to `VH_*` and
+`VAULTWARDEN_*`, so other names are ignored. Supervisor and child plumbing
+(pinned names) cannot be set through `VAULTWARDEN_*`: `DATA_FOLDER`,
+`DATABASE_URL`, `PATH`, `ROCKET_ADDRESS`, `ROCKET_PORT`, `WEB_VAULT_ENABLED`,
+`WEB_VAULT_FOLDER`, and `LD_*`.
 
 ## The env file
 
 The file is mounted at `/state/control/env`. It must be a regular file under
-`/state/control`, owned by uid 65532, mode `0600` or `0640`; symlinks are
-refused. Syntax is strict:
+`/state/control`, readable by container uid 65532, and never a symlink.
+Modes `0600` (owned by 65532) and `0640` are preferred; other-user
+permission bits (such as a host-owned `0644` file) log a warning. Syntax is
+strict:
 
 - `KEY=VALUE` lines, full-line `#` comments only;
 - no quoting semantics, no inline comments, no `$VAR` expansion;
@@ -99,7 +103,9 @@ for manifest updates, and the supervisor does not create the bucket.
 `VAULTWARDEN_SIGNUPS_ALLOWED=false` becomes `SIGNUPS_ALLOWED=false`. The
 supervisor pins `ROCKET_ADDRESS=127.0.0.1`, `ROCKET_PORT=<VH_VAULT_PORT>`,
 `DATA_FOLDER=/data`, `WEB_VAULT_FOLDER=/web-vault`, and sets
-`WEB_VAULT_ENABLED=false` when `/web-vault/index.html` is absent.
+`WEB_VAULT_ENABLED=false` when `/web-vault/index.html` is absent. The web
+vault itself is baked in at build time with the Containerfile
+`VAULTWARDEN_WEB_VAULT` build arg; it is not a runtime key.
 
 Vaultwarden also receives the child baseline environment (proxy variables,
 `SSL_CERT_FILE`, `SSL_CERT_DIR`, `TZ`). Image defaults fill only unset

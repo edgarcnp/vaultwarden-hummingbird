@@ -262,6 +262,31 @@ fn s3_settings_require_the_full_credential_set() {
     for key in ["VH_S3_ENDPOINT", "VH_S3_ACCESS_KEY", "VH_S3_SECRET_KEY"] {
         assert!(e.iter().any(|x| x.key() == key), "missing error for {key}");
     }
+    let e = errs(
+        &[
+            ("VH_S3_ENDPOINT", "https://s3.example.test"),
+            ("VH_S3_ACCESS_KEY", "AKIATEST"),
+            ("VH_S3_SECRET_KEY", "secret-test-key"),
+        ],
+        &[],
+    );
+    assert!(
+        e.iter().any(|x| x.key() == "VH_S3_BUCKET"),
+        "missing bucket must be an error, not disable S3: {e:?}"
+    );
+    let e = errs(
+        &[
+            ("VH_S3_ENDPOINT", "https://s3.example.test"),
+            ("VH_S3_BUCKET", ""),
+            ("VH_S3_ACCESS_KEY", "AKIATEST"),
+            ("VH_S3_SECRET_KEY", "secret-test-key"),
+        ],
+        &[],
+    );
+    assert!(
+        e.iter().any(|x| x.key() == "VH_S3_BUCKET"),
+        "empty bucket must be an error: {e:?}"
+    );
     let s = ok(
         &with_s3(&[
             ("VH_S3_PREFIX", "team/vault"),

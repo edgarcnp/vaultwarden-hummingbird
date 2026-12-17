@@ -4,6 +4,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use vh_domain::ctx::Cancel;
+
 use super::limiter::Limiter;
 use super::liveness::Liveness;
 
@@ -50,31 +52,50 @@ pub fn serve(listener: TcpListener, vault: Option<SocketAddr>) {
 }
 
 pub fn serve_with(listener: TcpListener, vault: Option<SocketAddr>, config: GateConfig) {
+    serve_until(listener, vault, config, &Cancel::new());
+}
+
+pub fn serve_until(
+    listener: TcpListener,
+    vault: Option<SocketAddr>,
+    config: GateConfig,
+    cancel: &Cancel,
+) {
+    if let Err(err) = listener.set_nonblocking(true) {
+        eprintln!("gate: cannot set listener nonblocking: {err}");
+        return;
+    }
     let limiter = Arc::new(Limiter::new(config.max_handlers));
     let live = Arc::new(Liveness::new(vault, config.cache_ttl, config.probe_timeout));
     let head_budget = config.head_budget;
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => match limiter.try_acquire() {
-                Some(permit) => {
-                    let live = Arc::clone(&live);
-                    if std::thread::Builder::new()
-                        .spawn(move || {
-                            handle_with(stream, &live, head_budget);
-                            drop(permit);
-                        })
-                        .is_err()
-                    {
-                        std::thread::sleep(ACCEPT_BACKOFF);
-                    }
+    while !cancel.is_cancelled() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
                 }
-                None => reject(stream),
-            },
-            Err(err) => {
-                if !is_per_connection(&err) {
-                    std::thread::sleep(ACCEPT_BACKOFF);
+                match limiter.try_acquire() {
+                    Some(permit) => {
+                        let live = Arc::clone(&live);
+                        if std::thread::Builder::new()
+                            .spawn(move || {
+                                handle_with(stream, &live, head_budget);
+                                drop(permit);
+                            })
+                            .is_err()
+                        {
+                            std::thread::sleep(ACCEPT_BACKOFF);
+                        }
+                    }
+                    None => reject(stream),
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::Interrupted || is_per_connection(&err) => {}
+            Err(_) => std::thread::sleep(ACCEPT_BACKOFF),
         }
     }
 }
@@ -92,7 +113,8 @@ fn respond(stream: &mut TcpStream, code: &str, text: &str) {
 }
 
 pub(super) fn handle_with(mut stream: TcpStream, live: &Liveness, budget: Duration) {
-    let deadline = Instant::now() + budget;
+    let start = Instant::now();
+    let remaining = || budget.saturating_sub(start.elapsed());
     let mut buf = [0u8; REQ_CAP];
     let mut used = 0usize;
     let line = loop {
@@ -102,11 +124,11 @@ pub(super) fn handle_with(mut stream: TcpStream, live: &Liveness, budget: Durati
         if used == buf.len() {
             break String::new();
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let left = remaining();
+        if left.is_zero() {
             break String::new();
         }
-        if stream.set_read_timeout(Some(remaining)).is_err() {
+        if stream.set_read_timeout(Some(left)).is_err() {
             return;
         }
         match stream.read(&mut buf[used..]) {

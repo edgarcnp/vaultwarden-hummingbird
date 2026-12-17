@@ -4,6 +4,7 @@
 //! pure settings schema, then verifies runtime resources (identity source and
 //! CA bundle) without performing network or process effects.
 use std::fmt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use vh_domain::config::{ConfigError, FileError, NodeStateMode, Settings, parse_env_file, resolve};
 use vh_domain::paths::Layout;
@@ -102,14 +103,33 @@ fn process_env() -> Result<Vec<(String, String)>, PlanError> {
 
 fn read_env_file(layout: &Layout) -> Result<Vec<(String, String)>, PlanError> {
     let path = layout.env_file();
-    let bytes = match fs::read_capped(&path, ENV_FILE_MAX_BYTES) {
+    let bytes = match fs::read_capped_anchored(&path, ENV_FILE_MAX_BYTES) {
         Ok(bytes) => bytes,
         Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(PlanError::EnvFile(e.to_string())),
     };
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && let Some(warning) = env_file_mode_warning(meta.permissions().mode(), meta.uid())
+    {
+        eprintln!("{warning}");
+    }
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| PlanError::EnvFile("file is not valid UTF-8".into()))?;
     parse_env_file(text).map_err(PlanError::Parse)
+}
+
+/// Warn, never refuse, when the env file grants other-user permissions.
+/// The file is mounted by the operator and rootless bind mounts may not be
+/// chownable to the container uid; logging makes the exposure visible.
+fn env_file_mode_warning(mode: u32, owner_uid: u32) -> Option<String> {
+    let mode = mode & 0o777;
+    if mode & 0o007 != 0 {
+        Some(format!(
+            "config: env file is mode {mode:03o} (owner uid {owner_uid}), accessible to other users; prefer 0600 or 0640"
+        ))
+    } else {
+        None
+    }
 }
 
 fn validate_runtime(settings: &Settings) -> Vec<String> {
@@ -133,7 +153,7 @@ fn validate_runtime(settings: &Settings) -> Vec<String> {
     if let Some(s3) = settings.s3()
         && let Some(ca) = s3.ca_file()
     {
-        match fs::read_capped(ca, CA_MAX_BYTES) {
+        match fs::read_capped_anchored(ca, CA_MAX_BYTES) {
             Ok(bytes) => {
                 if !bytes
                     .windows(b"-----BEGIN CERTIFICATE-----".len())
@@ -149,7 +169,7 @@ fn validate_runtime(settings: &Settings) -> Vec<String> {
 }
 
 fn state_has_identity(path: &std::path::Path) -> bool {
-    let bytes = match fs::read_capped(path, STATE_MAX_BYTES) {
+    let bytes = match fs::read_capped_anchored(path, STATE_MAX_BYTES) {
         Ok(bytes) => bytes,
         Err(_) => return false,
     };
@@ -200,4 +220,20 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_file_mode_warning_flags_other_user_bits_only() {
+        assert!(env_file_mode_warning(0o600, 65532).is_none());
+        assert!(env_file_mode_warning(0o640, 65532).is_none());
+        let warning = env_file_mode_warning(0o644, 1000).expect("world-readable warns");
+        assert!(warning.contains("644"), "{warning}");
+        assert!(warning.contains("0600"), "{warning}");
+        assert!(env_file_mode_warning(0o604, 1000).is_some());
+        assert!(env_file_mode_warning(0o601, 1000).is_some());
+    }
 }

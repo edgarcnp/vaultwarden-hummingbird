@@ -39,11 +39,13 @@ key, or a host that already gives an attacker root is not a container escape.
 
 - Tailscale is the only ingress. The vault binds loopback; the public port
   answers only `/alive`.
-- The supervisor is PID 1 and keeps `SETUID`, `SETGID`, `KILL`, and
-  `DAC_READ_SEARCH`. Children run with no capabilities and `no_new_privs`.
+- The supervisor is PID 1, runs as uid 65532 with no capabilities and
+  `no_new_privs`, and isolates each child with a per-child Landlock
+  filesystem allowlist.
 - The S3 bucket holds the node identity, signing keys, and vault files. Treat
   write access to it as equivalent to access to the vault.
-- A world-readable `.env` is detected and logged, not refused. Prefer `0600`
-  owned by `65532`, or `0640` with group `65532`.
+- An env file with other-user permission bits (for example a host-owned
+  `0644` file) is logged as a warning, not refused. Prefer `0600` owned by
+  `65532`, or `0640` with group `65532`.
 
 Architecture and failure rules: [docs/architecture.md](docs/architecture.md).

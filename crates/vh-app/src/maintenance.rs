@@ -11,6 +11,8 @@ use vh_domain::time::Clock;
 use crate::backup_engine::{BackupEngine, BackupOutcome, RestoreOutcome};
 use crate::sync_engine::{RestoreScope, SyncEngine, SyncOutcome};
 
+const RESTORE_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskKind {
     BulkRestore,
@@ -79,10 +81,11 @@ impl Reactor {
     }
 
     pub fn stop(self) {
-        self.stop_bounded(Duration::from_secs(5));
+        let _ = self.stop_bounded(Duration::from_secs(5));
     }
 
-    pub fn stop_bounded(mut self, timeout: Duration) {
+    /// Returns whether the worker thread stopped within the timeout.
+    pub fn stop_bounded(mut self, timeout: Duration) -> bool {
         self.cancel.cancel();
         let (lock, cv) = &*self.wake;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -116,6 +119,18 @@ impl Reactor {
             );
             drop(self.join.take());
         }
+        finished
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.cancel.cancel();
+            let (lock, cv) = &*self.wake;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
     }
 }
 
@@ -124,7 +139,7 @@ pub fn final_persist(settings: &Settings, store: &dyn ObjectStore, clock: &dyn C
     let total = ctx.remaining();
     let backup_budget = total.map(|remaining| remaining.saturating_sub(remaining / 3));
     let backup_ctx = match backup_budget {
-        Some(budget) => Ctx::at(Instant::now() + budget, cancel.clone()),
+        Some(budget) => Ctx::timeout(budget, cancel.clone()),
         None => ctx.clone(),
     };
     if settings.backup().enabled() {
@@ -139,7 +154,7 @@ pub fn final_persist(settings: &Settings, store: &dyn ObjectStore, clock: &dyn C
     if settings.s3().is_some() {
         let push_ctx = match total {
             Some(_) => match ctx.remaining() {
-                Some(budget) => Ctx::at(Instant::now() + budget, cancel),
+                Some(budget) => Ctx::timeout(budget, cancel),
                 None => Ctx::unbounded(cancel),
             },
             None => ctx.clone(),
@@ -170,7 +185,7 @@ fn build_tasks(settings: &Settings) -> Vec<Task> {
         tasks.push(Task {
             kind: TaskKind::Sync,
             interval: Some(interval),
-            next: now + interval,
+            next: now.checked_add(interval).unwrap_or(now),
         });
     }
     if settings.backup().enabled() {
@@ -178,7 +193,7 @@ fn build_tasks(settings: &Settings) -> Vec<Task> {
         tasks.push(Task {
             kind: TaskKind::Backup,
             interval: Some(interval),
-            next: now + interval,
+            next: now.checked_add(interval).unwrap_or(now),
         });
     }
     tasks
@@ -199,15 +214,25 @@ fn reactor_loop(
         let now = Instant::now();
         if let Some(index) = tasks.iter().position(|task| task.next <= now) {
             let task = tasks.remove(index);
-            run_task(settings, store.as_ref(), clock.as_ref(), &cancel, task.kind);
+            let retry = run_task(settings, store.as_ref(), clock.as_ref(), &cancel, task.kind);
             if cancel.is_cancelled() {
                 break;
             }
-            if let Some(interval) = task.interval {
+            if retry {
+                tasks.push(Task {
+                    kind: task.kind,
+                    interval: None,
+                    next: Instant::now()
+                        .checked_add(RESTORE_RETRY_DELAY)
+                        .unwrap_or_else(Instant::now),
+                });
+            } else if let Some(interval) = task.interval {
                 tasks.push(Task {
                     kind: task.kind,
                     interval: Some(interval),
-                    next: Instant::now() + interval,
+                    next: Instant::now()
+                        .checked_add(interval)
+                        .unwrap_or_else(Instant::now),
                 });
             }
             continue;
@@ -242,30 +267,48 @@ fn run_task(
     clock: &dyn Clock,
     cancel: &Cancel,
     kind: TaskKind,
-) {
+) -> bool {
     let ctx = Ctx::unbounded(cancel.clone());
     match kind {
         TaskKind::BulkRestore => match SyncEngine::new(settings, store, clock) {
             Ok(engine) => {
                 let outcome = engine.restore(RestoreScope::Bulk, &ctx);
                 log_sync_outcome("state bulk restore", &outcome);
+                bulk_restore_needs_retry(&outcome)
             }
-            Err(error) => eprintln!("maintenance: state bulk restore unavailable: {error}"),
-        },
-        TaskKind::Sync => match SyncEngine::new(settings, store, clock) {
-            Ok(engine) => {
-                let outcome = engine.push(&ctx);
-                log_sync_outcome("state sync push", &outcome);
+            Err(error) => {
+                eprintln!("maintenance: state bulk restore unavailable: {error}");
+                true
             }
-            Err(error) => eprintln!("maintenance: state sync push unavailable: {error}"),
         },
-        TaskKind::Backup => match BackupEngine::new(settings, store, clock) {
-            Ok(engine) => {
-                let outcome = engine.tick(&ctx);
-                log_backup_outcome("database backup", &outcome);
+        TaskKind::Sync => {
+            match SyncEngine::new(settings, store, clock) {
+                Ok(engine) => {
+                    let outcome = engine.push(&ctx);
+                    log_sync_outcome("state sync push", &outcome);
+                }
+                Err(error) => eprintln!("maintenance: state sync push unavailable: {error}"),
             }
-            Err(error) => eprintln!("maintenance: database backup unavailable: {error}"),
-        },
+            false
+        }
+        TaskKind::Backup => {
+            match BackupEngine::new(settings, store, clock) {
+                Ok(engine) => {
+                    let outcome = engine.tick(&ctx);
+                    log_backup_outcome("database backup", &outcome);
+                }
+                Err(error) => eprintln!("maintenance: database backup unavailable: {error}"),
+            }
+            false
+        }
+    }
+}
+
+fn bulk_restore_needs_retry(outcome: &SyncOutcome) -> bool {
+    match outcome {
+        SyncOutcome::Failed(_) => true,
+        SyncOutcome::Restored { incomplete, .. } => *incomplete > 0,
+        _ => false,
     }
 }
 
@@ -315,5 +358,26 @@ pub fn log_restore_outcome(task: &str, outcome: &RestoreOutcome) {
         RestoreOutcome::Refused(msg) => eprintln!("maintenance: {task} refused: {msg}"),
         RestoreOutcome::Aborted => eprintln!("maintenance: {task} aborted"),
         RestoreOutcome::Failed(msg) => eprintln!("maintenance: {task} failed: {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_restore_retries_only_failed_or_incomplete_outcomes() {
+        assert!(bulk_restore_needs_retry(&SyncOutcome::Failed("x".into())));
+        assert!(bulk_restore_needs_retry(&SyncOutcome::Restored {
+            pulled: 0,
+            incomplete: 1,
+        }));
+        assert!(!bulk_restore_needs_retry(&SyncOutcome::Restored {
+            pulled: 1,
+            incomplete: 0,
+        }));
+        assert!(!bulk_restore_needs_retry(&SyncOutcome::NoChanges));
+        assert!(!bulk_restore_needs_retry(&SyncOutcome::Aborted));
+        assert!(!bulk_restore_needs_retry(&SyncOutcome::Refused("x".into())));
     }
 }

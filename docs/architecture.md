@@ -51,7 +51,8 @@ The gate binds `VH_GATE_PORT` (default 8080) and answers only `GET /alive`:
 `200` when the loopback Vaultwarden probe succeeds, `503` when it fails, and
 `403` for other methods or paths, with no response body. Vaultwarden binds
 `127.0.0.1:<VH_VAULT_PORT>` (default gate port + 1). Tailscale is the only
-ingress; `tailscale serve` publishes the gate over tailnet HTTPS by default.
+ingress; `tailscale serve` publishes Vaultwarden
+(`http://127.0.0.1:<VH_VAULT_PORT>`) over tailnet HTTPS by default.
 
 ## Boot sequence
 
@@ -71,9 +72,9 @@ ingress; `tailscale serve` publishes the gate over tailnet HTTPS by default.
    `tailscale serve` when enabled.
 8. Spawn Vaultwarden under its Landlock allowlist.
 
-The background reactor runs one bulk restore, then periodic state pushes and
-database backups. Sync/push/backup failures are logged with typed outcomes and
-do not terminate a healthy vault.
+The background reactor runs one bulk restore (retrying failed or incomplete
+downloads), then periodic state pushes and database backups. Sync/push/backup
+failures are logged with typed outcomes and do not terminate a healthy vault.
 
 ## Shutdown
 

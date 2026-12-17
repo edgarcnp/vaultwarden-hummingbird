@@ -64,6 +64,40 @@ fn harness(root: &Path) -> (Layout, Settings, MemoryObjectStore, TestClock) {
 }
 
 #[test]
+fn unsafe_tree_entry_names_are_rejected_without_echoing_them() {
+    let outside = scratch("unsafe-outside");
+    write(&outside.join("secret"), b"outside-secret");
+    let root = scratch("unsafe-name");
+    let (l, s, store, clock) = harness(&root);
+    std::fs::create_dir_all(l.data_root().join("attachments")).unwrap();
+    symlink(
+        outside.join("secret"),
+        l.data_root().join("attachments/bad\nname"),
+    )
+    .unwrap();
+    let eng = SyncEngine::new(&s, &store, &clock).unwrap();
+    match eng.push(&ctx()) {
+        SyncOutcome::Failed(msg) => {
+            assert!(
+                !msg.contains('\n'),
+                "error echoed a control character: {msg:?}"
+            );
+            assert!(
+                !msg.contains("bad"),
+                "error echoed an untrusted entry name: {msg:?}"
+            );
+        }
+        other => panic!("expected failed push, got {other:?}"),
+    }
+    assert!(
+        store.list("team/", &ctx()).unwrap().is_empty(),
+        "refused scan must upload nothing"
+    );
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn push_refuses_symlinked_file_or_directory_in_durable_set() {
     let outside = scratch("outside");
     write(&outside.join("secret"), b"outside-secret");
@@ -103,4 +137,28 @@ fn push_refuses_symlinked_file_or_directory_in_durable_set() {
     let _ = std::fs::remove_dir_all(&root1);
     let _ = std::fs::remove_dir_all(&root2);
     let _ = std::fs::remove_dir_all(&root3);
+}
+
+#[test]
+fn reserved_staging_files_are_ignored_and_never_uploaded() {
+    let root = scratch("staging-ignore");
+    let (l, s, store, clock) = harness(&root);
+    write(&l.data_root().join("attachments/real"), b"real-upload");
+    write(
+        &l.data_root().join("attachments/.vh-tmp-leftover"),
+        b"staged-content",
+    );
+    let eng = SyncEngine::new(&s, &store, &clock).unwrap();
+    match eng.push(&ctx()) {
+        SyncOutcome::Pushed { uploaded, .. } => assert_eq!(uploaded, 1),
+        other => panic!("expected pushed, got {other:?}"),
+    }
+    let manifest = store
+        .get_bytes("team/manifest", 1 << 20, &ctx())
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(manifest).unwrap();
+    assert!(text.contains("vault/attachments/real"), "{text}");
+    assert!(!text.contains(".vh-tmp-"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
 }

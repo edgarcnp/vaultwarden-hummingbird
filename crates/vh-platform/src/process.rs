@@ -105,21 +105,19 @@ impl ChildProcess for SystemChild {
         if let Some(result) = slot.as_ref() {
             return wait_outcome(result);
         }
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return WaitOutcome::TimedOut;
             }
-            let (guard, result) = cv
-                .wait_timeout(slot, remaining)
+            let slice = remaining.min(Duration::from_secs(3600));
+            let (guard, _) = cv
+                .wait_timeout(slot, slice)
                 .unwrap_or_else(PoisonError::into_inner);
             slot = guard;
             if let Some(result) = slot.as_ref() {
                 return wait_outcome(result);
-            }
-            if result.timed_out() {
-                return WaitOutcome::TimedOut;
             }
         }
     }

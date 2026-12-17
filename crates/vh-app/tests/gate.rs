@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use vh_app::gate::{GateConfig, bind, healthcheck, healthcheck_until, serve_with};
+use vh_app::gate::{GateConfig, bind, healthcheck, healthcheck_until, serve_until, serve_with};
+use vh_domain::ctx::Cancel;
 
 fn spawn_gate(vault: Option<SocketAddr>, config: GateConfig) -> SocketAddr {
     let listener = bind(0).expect("bind gate");
@@ -218,4 +219,19 @@ fn liveness_cache_coalesces_concurrent_probes_and_expires() {
     let refreshed = roundtrip(gate, b"GET /alive HTTP/1.1\r\n\r\n");
     assert!(refreshed.starts_with("HTTP/1.1 200 OK"));
     assert_eq!(hits.load(Ordering::SeqCst), 2, "expired cache reprobes");
+}
+
+#[test]
+fn gate_stops_on_cancel_and_releases_the_listener() {
+    let listener = bind(0).expect("bind gate");
+    let port = listener.local_addr().unwrap().port();
+    let cancel = Cancel::new();
+    let worker_cancel = cancel.clone();
+    let join = std::thread::spawn(move || {
+        serve_until(listener, None, GateConfig::default(), &worker_cancel)
+    });
+    cancel.cancel();
+    join.join().expect("gate thread");
+    let rebound = bind(port).expect("cancel must release the gate port");
+    drop(rebound);
 }

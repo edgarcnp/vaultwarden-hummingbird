@@ -9,4 +9,4 @@ mod server;
 
 pub use healthcheck::{healthcheck, healthcheck_until};
 pub use probe::get_alive;
-pub use server::{GateConfig, bind, serve, serve_with};
+pub use server::{GateConfig, bind, serve, serve_until, serve_with};

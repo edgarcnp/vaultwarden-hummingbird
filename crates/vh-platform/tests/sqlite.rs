@@ -2,7 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use vh_domain::ctx::{Cancel, Ctx};
-use vh_platform::sqlite::{ImportError, dump, import, is_empty};
+use vh_platform::sqlite::{ImportError, SqliteError, dump, import, is_empty};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -49,20 +49,23 @@ fn row_count(path: &std::path::Path) -> i64 {
 #[test]
 fn emptiness_is_fail_closed_for_corrupt_or_unreadable_files() {
     let dir = scratch("empty");
-    assert!(is_empty(&dir.join("missing")).unwrap());
+    assert!(is_empty(&dir.join("missing"), &ctx()).unwrap());
     let fresh = dir.join("fresh.sqlite3");
     drop(rusqlite::Connection::open(&fresh).unwrap());
-    assert!(is_empty(&fresh).unwrap(), "no user tables is empty");
+    assert!(is_empty(&fresh, &ctx()).unwrap(), "no user tables is empty");
     let used = dir.join("used.sqlite3");
     make_db(&used, 1);
-    assert!(!is_empty(&used).unwrap());
+    assert!(!is_empty(&used, &ctx()).unwrap());
     let corrupt = dir.join("corrupt.sqlite3");
     std::fs::write(
         &corrupt,
         b"not a sqlite database at all, just garbage bytes",
     )
     .unwrap();
-    assert!(is_empty(&corrupt).is_err(), "corrupt must not look empty");
+    assert!(
+        is_empty(&corrupt, &ctx()).is_err(),
+        "corrupt must not look empty"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -154,6 +157,11 @@ fn expired_context_aborts_dump_and_import() {
             .checked_sub(Duration::from_secs(1))
             .expect("past"),
         Cancel::new(),
+    );
+    let empty_err = is_empty(&live, &expired).unwrap_err();
+    assert!(
+        matches!(empty_err, SqliteError::Aborted),
+        "got {empty_err:?}"
     );
     assert!(dump(&live, &staged, &expired).is_err());
     assert!(

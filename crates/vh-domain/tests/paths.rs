@@ -56,6 +56,22 @@ fn container_layout_is_fixed() {
 }
 
 #[test]
+fn nested_layout_still_maps_node_state_paths() {
+    let l = Layout::new(
+        PathBuf::from("/tmp/x/data"),
+        PathBuf::from("/tmp/x/data/state"),
+    );
+    assert_eq!(
+        logical_path_from_local(&l, &l.node_state_file()),
+        Some(rel("node/state"))
+    );
+    assert_eq!(
+        logical_path_from_local(&l, &l.node_cert_dir().join("a")),
+        Some(rel("node/certs/a"))
+    );
+}
+
+#[test]
 fn test_layout_roots_are_independent() {
     let l = Layout::new(PathBuf::from("/tmp/x/data"), PathBuf::from("/tmp/x/state"));
     assert_eq!(

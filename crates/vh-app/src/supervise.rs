@@ -73,6 +73,8 @@ pub struct Supervisor {
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     stop_cancel: Cancel,
+    gate_cancel: Cancel,
+    gate_join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Supervisor {
@@ -87,6 +89,8 @@ impl Supervisor {
             events_tx,
             events_rx,
             stop_cancel: Cancel::new(),
+            gate_cancel: Cancel::new(),
+            gate_join: None,
         })
     }
 
@@ -100,7 +104,10 @@ impl Supervisor {
     pub fn run(mut self) -> i32 {
         let running = match self.boot() {
             Ok(running) => running,
-            Err(code) => return code,
+            Err(code) => {
+                self.stop_gate();
+                return code;
+            }
         };
         let mut reactor = match self.start_reactor() {
             Ok(reactor) => reactor,
@@ -155,13 +162,22 @@ impl Supervisor {
             1
         })?;
         let vault_addr = SocketAddr::from(([127, 0, 0, 1], self.settings.vault_port()));
-        std::thread::Builder::new()
+        let gate_cancel = self.gate_cancel.clone();
+        let join = std::thread::Builder::new()
             .name("vh-gate".into())
-            .spawn(move || gate::serve(listener, Some(vault_addr)))
+            .spawn(move || {
+                gate::serve_until(
+                    listener,
+                    Some(vault_addr),
+                    gate::GateConfig::default(),
+                    &gate_cancel,
+                )
+            })
             .map_err(|e| {
                 log(&format!("cannot start gate thread: {e}"));
                 1
             })?;
+        self.gate_join = Some(join);
 
         self.boot_persistence()?;
         if self.stop_cancel.is_cancelled() {
@@ -272,7 +288,15 @@ impl Supervisor {
         let clock = Arc::clone(&self.deps.clock);
         let ctx = Ctx::unbounded(self.stop_cancel.clone());
         if self.settings.backup().adopt() {
-            let db_empty = sqlite::is_empty(&self.settings.layout().db_path()).unwrap_or(true);
+            let db_empty = match sqlite::is_empty(&self.settings.layout().db_path(), &ctx) {
+                Ok(empty) => empty,
+                Err(error) => {
+                    log(&format!(
+                        "cannot inspect database for backup adopt: {error}"
+                    ));
+                    return Err(1);
+                }
+            };
             if !db_empty {
                 match BackupEngine::new(&self.settings, store.as_ref(), clock.as_ref()) {
                     Ok(engine) => match engine.adopt(&ctx) {
@@ -400,6 +424,13 @@ impl Supervisor {
         code
     }
 
+    fn stop_gate(&mut self) {
+        self.gate_cancel.cancel();
+        if let Some(join) = self.gate_join.take() {
+            let _ = join.join();
+        }
+    }
+
     fn shutdown(
         &mut self,
         running: &Running,
@@ -407,18 +438,21 @@ impl Supervisor {
         exit_code: i32,
         mut forced: bool,
     ) -> i32 {
+        self.stop_gate();
         let children = [&running.tailscaled, &running.vault];
         for child in children {
             if !child.exited.load(Ordering::SeqCst) {
                 let _ = child.child.signal(Signal::Term);
             }
         }
-        if let Some(reactor) = reactor {
-            reactor.stop_bounded(Duration::from_secs(2));
-        }
+        let reactor_stopped = match reactor {
+            Some(reactor) => reactor.stop_bounded(Duration::from_secs(2)),
+            None => true,
+        };
         let term = self.deps.timeouts.term_grace;
         let exited = self.wait_exited(&children, term, &mut forced);
         if !exited {
+            forced = true;
             for child in children {
                 if !child.exited.load(Ordering::SeqCst) {
                     let _ = child.child.signal(Signal::Kill);
@@ -432,8 +466,14 @@ impl Supervisor {
         } else {
             self.deps.timeouts.persist
         };
-        let ctx = Ctx::timeout(budget, Cancel::new());
-        self.final_persist(&ctx);
+        if reactor_stopped {
+            let ctx = Ctx::timeout(budget, Cancel::new());
+            self.final_persist(&ctx);
+        } else {
+            log(
+                "maintenance reactor still running; skipping final persistence to avoid concurrent writes",
+            );
+        }
         exit_code
     }
 
@@ -443,19 +483,24 @@ impl Supervisor {
         grace: Duration,
         forced: &mut bool,
     ) -> bool {
-        let deadline = Instant::now() + grace;
+        let start = Instant::now();
         loop {
             if children.iter().all(|c| c.exited.load(Ordering::SeqCst)) {
                 return true;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = grace.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return false;
             }
-            match self.events_rx.recv_timeout(left) {
+            let slice = left.min(Duration::from_secs(3600));
+            match self.events_rx.recv_timeout(slice) {
                 Ok(Event::Stop) => *forced = true,
                 Ok(Event::ChildExited { .. }) => {}
-                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Timeout) => {
+                    if grace.saturating_sub(start.elapsed()).is_zero() {
+                        return false;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     return children.iter().all(|c| c.exited.load(Ordering::SeqCst));
                 }

@@ -110,6 +110,7 @@ fn read_manifest(store: &MemoryObjectStore) -> BackupManifest {
 struct ConflictStore {
     inner: MemoryObjectStore,
     manifest_conflict: AtomicBool,
+    manifest_fail: AtomicBool,
     competing_manifest: Vec<u8>,
 }
 
@@ -152,6 +153,9 @@ impl ObjectStore for ConflictStore {
         expected: Option<&str>,
         ctx: &Ctx,
     ) -> Result<(), StoreError> {
+        if key == "team/backup/manifest" && self.manifest_fail.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Permanent("manifest write failed".into()));
+        }
         self.inner.put_bytes_versioned(key, bytes, expected, ctx)
     }
     fn get_to_file(
@@ -185,6 +189,7 @@ fn backup_refuses_and_rolls_back_sidecars_on_manifest_conflict() {
     let store = ConflictStore {
         inner: MemoryObjectStore::default(),
         manifest_conflict: AtomicBool::new(false),
+        manifest_fail: AtomicBool::new(false),
         competing_manifest: b"concurrent-writer-backup-manifest".to_vec(),
     };
     let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
@@ -219,5 +224,57 @@ fn backup_refuses_and_rolls_back_sidecars_on_manifest_conflict() {
     );
     assert_eq!(sidecar(&l, "backup-lineage-"), lineage_before);
     assert_eq!(sidecar(&l, "backup-last-"), last_before);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn backup_restores_sidecars_and_gcs_orphan_after_manifest_failure() {
+    let root = scratch("manifest-failure");
+    let l = layout(&root);
+    let settings = settings_for(&l, "3");
+    let store = ConflictStore {
+        inner: MemoryObjectStore::default(),
+        manifest_conflict: AtomicBool::new(false),
+        manifest_fail: AtomicBool::new(false),
+        competing_manifest: Vec::new(),
+    };
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    make_db(&l.db_path(), 2);
+    let eng = BackupEngine::new(&settings, &store, &clock).unwrap();
+    assert_eq!(eng.tick(&ctx()), BackupOutcome::Persisted { generation: 1 });
+    let lineage_before = sidecar(&l, "backup-lineage-");
+    let last_before = sidecar(&l, "backup-last-");
+
+    replace_db(&l.db_path(), 4);
+    *clock.0.lock().unwrap() = Timestamp::from_unix(1_700_000_010);
+    store.manifest_fail.store(true, Ordering::SeqCst);
+    let outcome = eng.tick(&ctx());
+    assert!(
+        matches!(&outcome, BackupOutcome::Failed(msg) if msg.contains("manifest write failed")),
+        "got {outcome:?}"
+    );
+    assert_eq!(sidecar(&l, "backup-lineage-"), lineage_before);
+    assert_eq!(sidecar(&l, "backup-last-"), last_before);
+    assert_eq!(
+        store
+            .inner
+            .list("team/backup/objects/", &ctx())
+            .unwrap()
+            .len(),
+        2,
+        "failed manifest left its uploaded object staged for the next cleanup"
+    );
+
+    let outcome = eng.tick(&ctx());
+    assert_eq!(outcome, BackupOutcome::Persisted { generation: 2 });
+    assert_eq!(
+        store
+            .inner
+            .list("team/backup/objects/", &ctx())
+            .unwrap()
+            .len(),
+        2,
+        "orphan object must be garbage-collected on the next tick"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

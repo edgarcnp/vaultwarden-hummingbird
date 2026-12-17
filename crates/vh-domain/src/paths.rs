@@ -225,11 +225,12 @@ pub fn local_path(layout: &Layout, rel: &RelativePath) -> Option<PathBuf> {
 pub fn logical_path_from_local(layout: &Layout, local: &Path) -> Option<RelativePath> {
     if let Ok(rest) = local.strip_prefix(&layout.data_root) {
         let mut logical = String::from("vault");
-        if !append_components(&mut logical, rest) {
-            return None;
+        if append_components(&mut logical, rest)
+            && let Ok(rel) = RelativePath::parse(&logical)
+            && is_allowed(&rel)
+        {
+            return Some(rel);
         }
-        let rel = RelativePath::parse(&logical).ok()?;
-        return is_allowed(&rel).then_some(rel);
     }
     if local == layout.node_state_file() {
         return RelativePath::parse("node/state").ok();

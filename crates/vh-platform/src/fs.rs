@@ -14,6 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Reserved prefix for supervisor staging files created inside scanned trees.
+pub const TEMP_PREFIX: &str = ".vh-tmp-";
+
 #[derive(Debug)]
 pub enum FsError {
     Io(std::io::Error),
@@ -64,6 +67,11 @@ impl From<std::io::Error> for FsError {
     }
 }
 
+/// Process-unique staging file name using the reserved temp prefix.
+pub fn temp_file_name() -> String {
+    format!("{TEMP_PREFIX}{}", unique_suffix())
+}
+
 /// Process-unique suffix safe for temporary names across rapid restarts.
 pub fn unique_suffix() -> String {
     static NONCE: OnceLock<String> = OnceLock::new();
@@ -94,6 +102,18 @@ pub fn open_read_nofollow(path: &Path) -> Result<File, FsError> {
 /// enforcing a hard byte cap.
 pub fn read_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FsError> {
     let file = open_read_nofollow(path)?;
+    read_capped_file(file, max_bytes)
+}
+
+/// Read a regular file under an absolute path while refusing every symlink
+/// component from / down, enforcing a hard byte cap. Used for fixed config
+/// and CA paths that must not escape their directories through symlinks.
+pub fn read_capped_anchored(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FsError> {
+    let file = open_file_anchored(path)?;
+    read_capped_file(file, max_bytes)
+}
+
+fn read_capped_file(file: File, max_bytes: usize) -> Result<Vec<u8>, FsError> {
     let limit = max_bytes as u64;
     let take = limit.saturating_add(1);
     let mut buf = Vec::new();
@@ -104,6 +124,47 @@ pub fn read_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FsError> {
     Ok(buf)
 }
 
+fn open_file_anchored(path: &Path) -> Result<File, FsError> {
+    if !path.is_absolute() {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "anchored read requires an absolute path",
+        )));
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(FsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "path component is not UTF-8",
+                    )));
+                };
+                names.push(part);
+            }
+            _ => {
+                return Err(FsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains a dot or prefix component",
+                )));
+            }
+        }
+    }
+    let Some((name, parents)) = names.split_last() else {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path has no file component",
+        )));
+    };
+    let mut dir = open_dir_root(Path::new("/"), 0)?;
+    for parent in parents {
+        dir = open_dir_at(dir.as_raw_fd(), parent)?;
+    }
+    open_file_at(dir.as_raw_fd(), name)
+}
+
 fn libc_flags() -> i32 {
     nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC
 }
@@ -111,7 +172,10 @@ fn libc_flags() -> i32 {
 /// Create a file atomically: write a sibling temp file, fsync, set exact mode,
 /// rename over the target, then fsync the parent directory.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), FsError> {
-    let parent = path.parent().ok_or(FsError::MissingParent)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = path.file_name().ok_or(FsError::MissingFileName)?;
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
@@ -129,7 +193,8 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), FsError> 
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         drop(file);
         std::fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
+        let dir = File::open(parent)?;
+        sync_dir_fd(dir.as_raw_fd())?;
         Ok(())
     })();
     if result.is_err() {
@@ -138,10 +203,12 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), FsError> 
     result
 }
 
-/// Create a directory tree and set the final directory's exact mode.
+/// Create a directory tree and set the final directory's exact mode through
+/// a no-follow descriptor, refusing a symlinked final component.
 pub fn ensure_dir(path: &Path, mode: u32) -> Result<(), FsError> {
     std::fs::create_dir_all(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    let dir = open_dir_root(path, 0)?;
+    set_fd_mode(dir.as_raw_fd(), mode)?;
     Ok(())
 }
 
@@ -149,7 +216,8 @@ pub fn ensure_dir(path: &Path, mode: u32) -> Result<(), FsError> {
 pub fn ensure_root_dir(path: &Path, create_mode: u32) -> Result<(), FsError> {
     match std::fs::create_dir(path) {
         Ok(()) => {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(create_mode))?;
+            let dir = open_dir_root(path, 0)?;
+            set_fd_mode(dir.as_raw_fd(), create_mode)?;
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -162,11 +230,7 @@ pub fn ensure_root_dir(path: &Path, create_mode: u32) -> Result<(), FsError> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(path)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(create_mode))?;
-            Ok(())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_dir(path, create_mode),
         Err(e) => Err(FsError::Io(e)),
     }
 }
@@ -195,7 +259,7 @@ pub struct EntryStat {
 }
 
 fn c_name(name: &str) -> Result<CString, FsError> {
-    if name.is_empty() || name.contains('/') || name.contains('\0') {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(FsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid single-path component",
@@ -225,7 +289,7 @@ pub fn open_dir_root(path: &Path, create_mode: u32) -> Result<OwnedFd, FsError> 
         Err(e) => return Err(e),
     };
     if created {
-        let _ = set_fd_mode(fd.as_raw_fd(), create_mode);
+        set_fd_mode(fd.as_raw_fd(), create_mode)?;
     }
     Ok(fd)
 }
@@ -285,7 +349,7 @@ pub fn ensure_dir_at(parent: RawFd, name: &str, mode: u32) -> Result<OwnedFd, Fs
     }
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     if rc == 0 {
-        let _ = set_fd_mode(fd.as_raw_fd(), mode);
+        set_fd_mode(fd.as_raw_fd(), mode)?;
     }
     Ok(fd)
 }
@@ -308,8 +372,13 @@ pub fn open_dir_beneath(
 }
 
 /// A path under a pinned directory descriptor via /proc/self/fd.
-pub fn fd_child_path(dir: &OwnedFd, name: &str) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name))
+pub fn fd_child_path(dir: &OwnedFd, name: &str) -> Result<PathBuf, FsError> {
+    c_name(name)?;
+    Ok(PathBuf::from(format!(
+        "/proc/self/fd/{}/{}",
+        dir.as_raw_fd(),
+        name
+    )))
 }
 
 /// Stat a child entry without following a final symlink; None when absent.
@@ -360,7 +429,11 @@ pub fn open_file_at(parent: RawFd, name: &str) -> Result<File, FsError> {
     if raw < 0 {
         return Err(FsError::Io(std::io::Error::last_os_error()));
     }
-    Ok(unsafe { File::from_raw_fd(raw) })
+    let file = unsafe { File::from_raw_fd(raw) };
+    if !file.metadata()?.is_file() {
+        return Err(FsError::NotRegularFile);
+    }
+    Ok(file)
 }
 
 /// Publish a same-directory stage to a final name without replacing an

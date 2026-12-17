@@ -41,12 +41,14 @@ restore authority. If the manifest does not exist, this is a fresh node.
   incomplete critical restore on an existing manifest aborts boot, so
   Vaultwarden never starts over missing config/keys and cannot overwrite the
   remote state later.
-- **Bulk restore** runs once in the background after boot, and is fill-only:
-  paths already present locally are skipped.
-- Each object is downloaded into staging beside its destination, verified
-  for size and SHA-256, and published with a no-replace operation after
-  refusing symlinks anywhere in the destination path. Restore works when
-  `/data` and `/state` are separate filesystems.
+- **Bulk restore** runs in the background after boot and retries failed or
+  incomplete downloads while the process runs; it is fill-only, so paths
+  already present locally are skipped.
+- Each object is downloaded into a reserved `.vh-tmp-*` staging file beside
+  its destination, verified for size and SHA-256, and published with a
+  no-replace operation after refusing symlinks anywhere in the destination
+  path. Leftover reserved staging files are ignored by scans. Restore works
+  when `/data` and `/state` are separate filesystems.
 - Paths that fail to download are recorded in the identity-scoped
   `incomplete-<id>.set` sidecar. Markers are flushed even when a restore is
   aborted, and are reconciled against live files/manifest entries.

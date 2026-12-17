@@ -227,16 +227,17 @@ contains new-format backups.
   critical sync state before spawning tailscaled, waits for the node socket,
   runs `tailscale up`, performs the post-up state push, optionally configures
   `tailscale serve` and verifies its status, then spawns Vaultwarden.
-- The background reactor performs one immediate bulk sync restore, then
-  periodic sync pushes and backups at their configured intervals. Final
-  shutdown runs a backup tick and a state push within the persist budget.
+- The background reactor performs an immediate bulk sync restore (retrying
+  failed or incomplete downloads), then periodic sync pushes and backups at
+  their configured intervals. Final shutdown runs a backup tick and a state
+  push within the persist budget when the reactor stopped cleanly.
 - Sync restore is fill-only: existing local paths are skipped. Downloads are
   verified into staging and hard-linked into place; failures are recorded in
   the incomplete sidecar.
 - The gate binds the public port and answers only `GET /alive`: `200`
   when the loopback vault probe succeeds, `503` when it fails, and `403`
   for other methods/paths, with no response body. It caps handlers, request
-  head size/time, and caches liveness briefly. `vh-supervisor --healthcheck`
+  head size/time, and caches liveness briefly. `/entrypoint --healthcheck`
   probes the gate on loopback within 6 seconds and exits 0/1. Unknown or
   extra arguments exit 2 before any boot side effect.
 - SIGTERM, SIGINT, SIGHUP, and SIGQUIT are blocked in the supervisor thread
@@ -277,7 +278,8 @@ Suggested cutover: stop the old container; copy local data into the new fixed
 layout; adapt the env file; point `VH_S3_*` at a fresh prefix; start with
 `VH_BACKUP_ENABLED=true` and watch the first dump/push; if backing up an
 already populated bucket of new-format backups, use `VH_BACKUP_ADOPT=true`
-once; run `vh-supervisor --healthcheck` and verify logs.
+once; run `/entrypoint --healthcheck` (for example
+`podman exec vaultwarden /entrypoint --healthcheck`) and verify logs.
 
 ## Production assumptions and known gaps
 

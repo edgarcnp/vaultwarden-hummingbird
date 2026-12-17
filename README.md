@@ -47,7 +47,8 @@ tailscaled cannot read `/state/control` or each other's writable paths.
 
 3. Start the container. The `.env` file is mounted at the fixed path
    `/state/control/env`, not passed as container environment, so its secrets
-   stay out of `podman inspect`.
+   stay out of `podman inspect`. Make sure the host file is readable by
+   container uid 65532 (for example mode `0644`).
 
    ```sh
    podman run -d --name vaultwarden \
@@ -56,6 +57,7 @@ tailscaled cannot read `/state/control` or each other's writable paths.
      --cap-drop=ALL \
      --security-opt no-new-privileges \
      --read-only --tmpfs /tmp:size=64m \
+     --stop-timeout 180 \
      -v "$PWD/.env:/state/control/env:ro,z" \
      -v vw-data:/data -v vw-state:/state \
      ghcr.io/edgarcnp/vaultwarden-hummingbird:latest
@@ -92,9 +94,13 @@ See [operations](docs/operations.md) for compose and bind-mount setups.
 | `VAULTWARDEN_SIGNUPS_ALLOWED` | Set `false` after you create your accounts. |
 | `VAULTWARDEN_ADMIN_TOKEN` | Enables the `/admin` panel; use a long random value. |
 | `VAULTWARDEN_USER_ATTACHMENT_LIMIT` | `0` disables attachments; raise it to allow them. |
-| `VAULTWARDEN_WEB_VAULT_ENABLED` | `false` hides the web vault; the apps still work. |
 | `VAULTWARDEN_PUSH_ENABLED` | Mobile push; needs Bitwarden host credentials. |
 | `VH_TAILSCALE_HOSTNAME` | The node name; default `vaultwarden-hummingbird`. |
+
+The web vault is baked into the image at build time: rebuild with the
+`VAULTWARDEN_WEB_VAULT=false` build arg for an API-only image. Runtime
+`VAULTWARDEN_WEB_VAULT_ENABLED` and `VAULTWARDEN_WEB_VAULT_FOLDER` are
+reserved and refused.
 
 Every key, default, and rule is in [`.env.example`](.env.example) and the
 [configuration guide](docs/configuration.md).
@@ -130,7 +136,8 @@ and rollback rules.
 - **`/alive` returns `503`.** The vault is not answering; its error is in the
   container log.
 - **A backup was skipped.** Nothing was lost; the next cycle retries. The log
-  names the S3 setting, free space on `/state`, or the lineage guard.
+  names the outcome (empty database, unchanged, refused, aborted, or failed
+  with the error).
 
 More cases: [troubleshooting](docs/operations.md#troubleshooting).
 

@@ -8,8 +8,11 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Report whether the vault answers GET /alive with a 2xx status line inside
 /// one absolute budget. Nothing from the response beyond the status survives.
 pub fn get_alive(addr: SocketAddr, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let remaining = || deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return false;
+    }
+    let start = Instant::now();
+    let remaining = || timeout.saturating_sub(start.elapsed());
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
@@ -45,9 +48,18 @@ pub fn get_alive(addr: SocketAddr, timeout: Duration) -> bool {
             Err(_) => return false,
         }
     };
-    std::str::from_utf8(line)
-        .ok()
-        .and_then(|l| l.split_whitespace().nth(1))
+    let Ok(status_line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let mut parts = status_line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if !version.starts_with("HTTP/") {
+        return false;
+    }
+    parts
+        .next()
         .and_then(|code| code.parse::<u16>().ok())
         .is_some_and(|code| (200..300).contains(&code))
 }
@@ -56,6 +68,20 @@ pub fn get_alive(addr: SocketAddr, timeout: Duration) -> bool {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn non_http_status_lines_are_not_healthy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = conn.read(&mut req);
+                let _ = conn.write_all(b"OK 200 OK\r\nConnection: close\r\n\r\n");
+            }
+        });
+        assert!(!get_alive(addr, Duration::from_secs(1)));
+    }
 
     #[test]
     fn a_dripping_vault_cannot_extend_the_probe_budget() {

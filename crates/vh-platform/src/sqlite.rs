@@ -63,12 +63,15 @@ impl fmt::Display for ImportError {
 
 impl std::error::Error for ImportError {}
 
-fn open_read_only(path: &Path) -> Result<Connection, rusqlite::Error> {
+fn open_read_only(path: &Path, ctx: &Ctx) -> Result<Connection, SqliteError> {
+    ctx.check().map_err(|_| SqliteError::Aborted)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(Duration::from_secs(30))?;
+    let cap = Duration::from_secs(30);
+    let timeout = ctx.remaining().map_or(cap, |left| left.min(cap));
+    conn.busy_timeout(timeout)?;
     Ok(conn)
 }
 
@@ -80,7 +83,7 @@ fn install_interrupt(conn: &mut Connection, ctx: &Ctx) -> Result<(), SqliteError
 
 /// True only when the database has no user tables; missing file is empty, but
 /// corrupt, unreadable, or symlinked paths are errors (never silently empty).
-pub fn is_empty(path: &Path) -> Result<bool, SqliteError> {
+pub fn is_empty(path: &Path, ctx: &Ctx) -> Result<bool, SqliteError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -93,7 +96,7 @@ pub fn is_empty(path: &Path) -> Result<bool, SqliteError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(SqliteError::Io(e)),
     }
-    let conn = open_read_only(path)?;
+    let conn = open_read_only(path, ctx)?;
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND lower(name) NOT GLOB 'sqlite_*'",
         [],
@@ -111,7 +114,7 @@ pub fn dump(db_path: &Path, dst_path: &Path, ctx: &Ctx) -> Result<(), SqliteErro
             "dump destination already exists",
         )));
     }
-    let mut conn = open_read_only(db_path)?;
+    let mut conn = open_read_only(db_path, ctx)?;
     install_interrupt(&mut conn, ctx)?;
     let dst = dst_path.to_str().ok_or_else(|| {
         SqliteError::Io(std::io::Error::new(
@@ -164,7 +167,7 @@ pub fn import(staged: &Path, db_path: &Path, ctx: &Ctx) -> Result<(), ImportErro
         return Err(ImportError::Aborted);
     }
     // Refuse a non-empty live database up front.
-    match live_is_empty(db_path)? {
+    match live_is_empty(db_path, ctx)? {
         true => {}
         false => return Err(ImportError::Local),
     }
@@ -204,7 +207,11 @@ fn map_db_error(error: rusqlite::Error) -> SqliteError {
 }
 
 fn verify_integrity(staged: &Path, ctx: &Ctx) -> Result<String, ImportError> {
-    let mut conn = open_read_only(staged).map_err(classify_sqlite_error)?;
+    let mut conn = open_read_only(staged, ctx).map_err(|e| match e {
+        SqliteError::Aborted => ImportError::Aborted,
+        SqliteError::Db(error) => classify_sqlite_error(error),
+        SqliteError::Io(_) => ImportError::Local,
+    })?;
     install_interrupt(&mut conn, ctx).map_err(|_| ImportError::Local)?;
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
         Ok(value) => Ok(value),
@@ -212,9 +219,11 @@ fn verify_integrity(staged: &Path, ctx: &Ctx) -> Result<String, ImportError> {
     }
 }
 
-fn live_is_empty(db_path: &Path) -> Result<bool, ImportError> {
+fn live_is_empty(db_path: &Path, ctx: &Ctx) -> Result<bool, ImportError> {
     match std::fs::symlink_metadata(db_path) {
-        Ok(meta) if meta.file_type().is_file() => is_empty(db_path).map_err(|_| ImportError::Local),
+        Ok(meta) if meta.file_type().is_file() => {
+            is_empty(db_path, ctx).map_err(|_| ImportError::Local)
+        }
         Ok(_) => Err(ImportError::Local),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(_) => Err(ImportError::Local),
@@ -250,7 +259,7 @@ fn publish_copy(staged: &Path, db_path: &Path, temp: &Path, ctx: &Ctx) -> Result
     }
     // Re-verify emptiness at the last moment, then remove the empty live file
     // so no-replace hard_link is the publication primitive.
-    match live_is_empty(db_path)? {
+    match live_is_empty(db_path, ctx)? {
         true => {}
         false => return Err(ImportError::Local),
     }

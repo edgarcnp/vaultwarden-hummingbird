@@ -1,4 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vh_domain::time::Clock;
 use vh_platform::clock::SystemClock;
@@ -87,6 +88,30 @@ fn read_capped_rejects_oversize_missing_and_symlinks() {
 }
 
 #[test]
+fn read_capped_anchored_refuses_intermediate_symlink_components() {
+    let dir = scratch("anchored");
+    let real = dir.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::write(real.join("file"), b"secret").unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let target = link.join("file");
+    assert!(
+        read_capped(&target, 10).is_ok(),
+        "plain read still follows parents"
+    );
+    assert!(
+        vh_platform::fs::read_capped_anchored(&target, 10).is_err(),
+        "anchored read must refuse an intermediate symlink"
+    );
+    assert!(
+        vh_platform::fs::read_capped_anchored(Path::new("relative"), 10).is_err(),
+        "anchored read requires an absolute path"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ensure_dir_creates_tree_with_exact_mode() {
     let dir = scratch("dir");
     let nested = dir.join("a").join("b");
@@ -94,5 +119,36 @@ fn ensure_dir_creates_tree_with_exact_mode() {
     let mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o700);
     ensure_dir(&nested, 0o700).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensure_dir_refuses_a_symlink_without_chmodding_the_target() {
+    let dir = scratch("symlink-dir");
+    let target = dir.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(
+        ensure_dir(&link, 0o700).is_err(),
+        "symlink dir must be refused"
+    );
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "symlink target mode must be unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descriptor_relative_helpers_refuse_dot_components() {
+    let dir = scratch("dot-components");
+    let nested = dir.join("child");
+    std::fs::create_dir(&nested).unwrap();
+    for components in [vec![".."], vec!["."], vec!["child", ".."]] {
+        assert!(
+            vh_platform::fs::open_dir_beneath(&nested, &components, 0).is_err(),
+            "accepted escaping components {components:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,11 +4,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use ureq::http::Response;
 use vh_domain::content::ContentHash;
-use vh_domain::ctx::Ctx;
+use vh_domain::ctx::{Cancel, Ctx};
 use vh_domain::ports::{Expect, StoreError};
 
 use super::multipart::MULTIPART_THRESHOLD;
@@ -83,7 +84,7 @@ impl S3Store {
         }
         let hash_text = sha256.as_str();
         let result = if size > MULTIPART_THRESHOLD {
-            self.upload_multipart(key, &mut file, size, ctx)
+            self.upload_multipart(key, &mut file, size, sha256, &before, ctx)
         } else {
             self.with_retry(ctx, || {
                 file.seek(SeekFrom::Start(0))
@@ -103,19 +104,17 @@ impl S3Store {
         };
         match result {
             Ok(()) => {
-                let after = file
-                    .metadata()
-                    .map_err(|e| StoreError::Local(format!("cannot re-inspect upload: {e}")))?;
-                let unchanged = after.dev() == before.dev()
-                    && after.ino() == before.ino()
-                    && after.len() == size
-                    && after.mtime() == before.mtime()
-                    && after.mtime_nsec() == before.mtime_nsec()
-                    && after.ctime() == before.ctime()
-                    && after.ctime_nsec() == before.ctime_nsec();
-                if !unchanged {
-                    let _ = self.delete_once(key, ctx);
-                    return Err(StoreError::Local("upload file changed during send".into()));
+                if size <= MULTIPART_THRESHOLD {
+                    let after = file
+                        .metadata()
+                        .map_err(|e| StoreError::Local(format!("cannot re-inspect upload: {e}")))?;
+                    if !same_file_state(&before, &after, size) {
+                        let ctx = Ctx::timeout(Duration::from_secs(10), Cancel::new());
+                        if let Err(err) = self.delete_once(key, &ctx) {
+                            eprintln!("supervisor: cannot remove unverified upload: {err}");
+                        }
+                        return Err(StoreError::Local("upload file changed during send".into()));
+                    }
                 }
                 Ok(())
             }
@@ -144,11 +143,7 @@ impl S3Store {
         let parent = dst
             .parent()
             .ok_or_else(|| StoreError::Local("destination has no parent".into()))?;
-        let name = dst
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "object".into());
-        let temp_path = parent.join(format!(".{name}.s3tmp-{}", crate::fs::unique_suffix()));
+        let temp_path = parent.join(crate::fs::temp_file_name());
         let _guard = TempGuard(temp_path.clone());
         let mut file = OpenOptions::new()
             .create_new(true)
@@ -208,4 +203,14 @@ impl S3Store {
         }
         Ok(())
     }
+}
+
+fn same_file_state(before: &std::fs::Metadata, after: &std::fs::Metadata, size: u64) -> bool {
+    after.dev() == before.dev()
+        && after.ino() == before.ino()
+        && after.len() == size
+        && after.mtime() == before.mtime()
+        && after.mtime_nsec() == before.mtime_nsec()
+        && after.ctime() == before.ctime()
+        && after.ctime_nsec() == before.ctime_nsec()
 }

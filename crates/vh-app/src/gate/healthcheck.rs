@@ -18,16 +18,17 @@ pub fn healthcheck(port: u16) -> bool {
 }
 
 pub fn healthcheck_until(addr: SocketAddr, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
+    let start = Instant::now();
+    let remaining = || budget.saturating_sub(start.elapsed());
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let left = remaining();
+        if left.is_zero() {
             return false;
         }
-        if get_alive(addr, remaining.min(PROBE_TIMEOUT)) {
+        if get_alive(addr, left.min(PROBE_TIMEOUT)) {
             return true;
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = remaining();
         if left.is_zero() {
             return false;
         }

@@ -52,8 +52,9 @@ services:
     # tailnet-only via tailscale serve.
     ports:
       - "127.0.0.1:8080:8080"
-    # /state/control/env is the strict supervisor config file (owner 65532,
-    # mode 0600 or 0640; it must be a regular file, never a symlink).
+    # /state/control/env is the strict supervisor config file (regular file,
+    # never a symlink, readable by uid 65532; 0600/0640 preferred, other-user
+    # permission bits such as host-owned 0644 log a warning).
     # vw-data persists /data (0770); vw-state persists /state (0710) with
     # /state/node (0700) and /state/control (0700).
     volumes:

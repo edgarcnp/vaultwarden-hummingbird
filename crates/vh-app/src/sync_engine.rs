@@ -180,6 +180,7 @@ impl<'a> SyncEngine<'a> {
         let mut sidecars =
             SyncSidecars::load(&self.layout, &self.sidecar_id).map_err(OpError::Failed)?;
 
+        let local_paths: BTreeSet<RelativePath> = local.keys().cloned().collect();
         let input = PushInput {
             local,
             remote_manifest: remote_manifest.as_ref().map(|m| m.manifest.clone()),
@@ -196,6 +197,14 @@ impl<'a> SyncEngine<'a> {
         };
         if ctx.check().is_err() {
             return Err(OpError::Aborted);
+        }
+        let manifest_text = plan.manifest.encode();
+        let tombstones_text = plan.tombstones.encode();
+        if let Err(msg) = check_metadata_cap("state manifest", &manifest_text) {
+            return Ok(SyncOutcome::Refused(msg));
+        }
+        if let Err(msg) = check_metadata_cap("state tombstones", &tombstones_text) {
+            return Ok(SyncOutcome::Refused(msg));
         }
 
         let mut uploaded = 0usize;
@@ -243,7 +252,7 @@ impl<'a> SyncEngine<'a> {
             let expected = remote_manifest.as_ref().map(|m| m.version.as_str());
             match self.store.put_bytes_versioned(
                 &self.key("manifest"),
-                plan.manifest.encode().as_bytes(),
+                manifest_text.as_bytes(),
                 expected,
                 ctx,
             ) {
@@ -259,7 +268,7 @@ impl<'a> SyncEngine<'a> {
         if tombstones_changed {
             match self.store.put_bytes_versioned(
                 &self.key("tombstones"),
-                plan.tombstones.encode().as_bytes(),
+                tombstones_text.as_bytes(),
                 remote_tombstones.version.as_deref(),
                 ctx,
             ) {
@@ -276,6 +285,17 @@ impl<'a> SyncEngine<'a> {
         let mut sidecar_dirty = false;
         for path in &uploaded_paths {
             if sidecars.repair.remove(path) {
+                sidecar_dirty = true;
+            }
+        }
+        let stale_repair: Vec<RelativePath> = sidecars
+            .repair
+            .iter()
+            .filter(|path| !local_paths.contains(*path))
+            .cloned()
+            .collect();
+        for path in stale_repair {
+            if sidecars.repair.remove(&path) {
                 sidecar_dirty = true;
             }
         }
@@ -400,8 +420,9 @@ impl<'a> SyncEngine<'a> {
             if ctx.check().is_err() {
                 return Err(OpError::Aborted);
             }
-            let stage_name = format!(".{}.restore-{}", dest.final_name, fs::unique_suffix());
-            let stage = fs::fd_child_path(&parent, &stage_name);
+            let stage_name = fs::temp_file_name();
+            let stage = fs::fd_child_path(&parent, &stage_name)
+                .map_err(|e| OpError::Failed(format!("invalid restore stage path: {e}")))?;
             let key = self.key(&format!("objects/{}", entry.hash));
             let expect = Expect {
                 size: Some(entry.size),
@@ -411,26 +432,28 @@ impl<'a> SyncEngine<'a> {
             match self.store.get_to_file(&key, &stage, &expect, ctx) {
                 Ok(()) => {}
                 Err(StoreError::Aborted) => {
-                    let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
+                    cleanup_stage(parent.as_raw_fd(), &stage_name);
                     return Err(OpError::Aborted);
                 }
                 Err(_) => {
-                    let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
+                    cleanup_stage(parent.as_raw_fd(), &stage_name);
                     sidecars.incomplete.insert(path.clone());
                     failures += 1;
                     continue;
                 }
             }
             if ctx.check().is_err() {
-                let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
+                cleanup_stage(parent.as_raw_fd(), &stage_name);
                 return Err(OpError::Aborted);
             }
             let published =
                 fs::link_at_noreplace(parent.as_raw_fd(), &stage_name, &dest.final_name);
-            let _ = fs::unlink_at(parent.as_raw_fd(), &stage_name);
+            cleanup_stage(parent.as_raw_fd(), &stage_name);
             match published {
                 Ok(()) => {
-                    let _ = fs::sync_dir_fd(parent.as_raw_fd());
+                    if let Err(err) = fs::sync_dir_fd(parent.as_raw_fd()) {
+                        eprintln!("supervisor: cannot sync restored directory: {err}");
+                    }
                     pulled += 1;
                     sidecars.incomplete.remove(path);
                 }
@@ -462,11 +485,29 @@ impl<'a> SyncEngine<'a> {
     }
 }
 
+fn cleanup_stage(parent: std::os::fd::RawFd, name: &str) {
+    match fs::unlink_at(parent, name) {
+        Ok(()) => {}
+        Err(err) if err.is_not_found() => {}
+        Err(err) => eprintln!("supervisor: cannot remove restore staging file: {err}"),
+    }
+}
+
 fn scope_matches(scope: RestoreScope, layout: &Layout, path: &RelativePath) -> bool {
     match durable_class(layout, path) {
         Some(DurableClass::Critical) => matches!(scope, RestoreScope::Critical),
         Some(DurableClass::Bulk) => matches!(scope, RestoreScope::Bulk),
         None => false,
+    }
+}
+
+fn check_metadata_cap(label: &str, text: &str) -> Result<(), String> {
+    if text.len() > META_MAX_BYTES {
+        Err(format!(
+            "{label} exceeds the {META_MAX_BYTES}-byte read cap; refusing to publish"
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -480,5 +521,19 @@ fn describe_refusal(refusal: PushRefusal) -> String {
             tombstoned,
             manifest,
         } => format!("mass deletion refused: {tombstoned} of {manifest} paths"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_write_cap_rejects_oversized_manifest_or_tombstones() {
+        let ok = "x".repeat(META_MAX_BYTES);
+        assert!(check_metadata_cap("manifest", &ok).is_ok());
+        let too_big = "x".repeat(META_MAX_BYTES + 1);
+        assert!(check_metadata_cap("manifest", &too_big).is_err());
+        assert!(check_metadata_cap("tombstones", &too_big).is_err());
     }
 }

@@ -84,7 +84,6 @@ impl ObjectStore for MemoryObjectStore {
     ) -> Result<(), StoreError> {
         checked(ctx)?;
         validate_key(key)?;
-        let cap = usize::try_from(size).map_err(|_| StoreError::Local("file too large".into()))?;
         let file = crate::fs::open_read_nofollow(path)
             .map_err(|e| StoreError::Local(format!("cannot open upload: {e}")))?;
         let meta = file
@@ -93,11 +92,34 @@ impl ObjectStore for MemoryObjectStore {
         if !meta.is_file() || meta.len() != size {
             return Err(StoreError::Local("file size changed before upload".into()));
         }
-        let mut bytes = Vec::with_capacity(cap);
-        file.take((size).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| StoreError::Local(e.to_string()))?;
-        if bytes.len() as u64 != size {
+        let mut file = file;
+        let mut bytes = Vec::new();
+        let mut remaining = size;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            checked(ctx)?;
+            let want = remaining.min(buf.len() as u64) as usize;
+            let read = file
+                .read(&mut buf[..want])
+                .map_err(|e| StoreError::Local(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            bytes
+                .try_reserve(read)
+                .map_err(|_| StoreError::Local("cannot allocate upload buffer".into()))?;
+            bytes.extend_from_slice(&buf[..read]);
+            remaining -= read as u64;
+        }
+        if remaining != 0 {
+            return Err(StoreError::Local("file size changed before upload".into()));
+        }
+        let mut extra = [0u8; 1];
+        if file
+            .read(&mut extra)
+            .map_err(|e| StoreError::Local(e.to_string()))?
+            != 0
+        {
             return Err(StoreError::Local("file size changed before upload".into()));
         }
         let actual = sha256_bytes(&bytes).map_err(|e| StoreError::Local(e.to_string()))?;
@@ -129,16 +151,16 @@ impl ObjectStore for MemoryObjectStore {
     ) -> Result<Option<VersionedBytes>, StoreError> {
         checked(ctx)?;
         validate_key(key)?;
-        let Some((bytes, version)) = self
-            .lock()
-            .get(key)
-            .map(|s| (s.bytes.clone(), s.version.clone()))
-        else {
-            return Ok(None);
+        let (bytes, version) = {
+            let guard = self.lock();
+            let Some(stored) = guard.get(key) else {
+                return Ok(None);
+            };
+            if stored.bytes.len() > max_bytes {
+                return Err(StoreError::Invalid("object exceeds byte cap".into()));
+            }
+            (stored.bytes.clone(), stored.version.clone())
         };
-        if bytes.len() > max_bytes {
-            return Err(StoreError::Invalid("object exceeds byte cap".into()));
-        }
         Ok(Some(VersionedBytes { bytes, version }))
     }
 

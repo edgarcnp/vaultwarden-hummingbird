@@ -8,13 +8,14 @@ are required; the image runs as uid 65532 and isolates children with Landlock.
 ```sh
 cp .env.example .env
 # edit .env: set VH_TAILSCALE_AUTHKEY and VAULTWARDEN_DOMAIN
-chmod 0600 .env
+chmod 0644 .env   # or chown 65532:65532 .env && chmod 0600 .env
 podman run -d --name vaultwarden \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   --cap-drop=ALL \
   --security-opt no-new-privileges \
   --read-only --tmpfs /tmp:size=64m \
+  --stop-timeout 180 \
   -v "$PWD/.env:/state/control/env:ro,z" \
   -v vw-data:/data -v vw-state:/state \
   ghcr.io/edgarcnp/vaultwarden-hummingbird:latest
@@ -22,7 +23,8 @@ podman run -d --name vaultwarden \
 
 The host env file must be readable by container uid 65532 (mode `0600` owned
 by 65532, or `0640` with a matching group, or `0644`). It must be a regular
-file, never a symlink.
+file, never a symlink. Other-user permission bits (such as host-owned `0644`)
+log a warning but are accepted.
 
 ## Volumes and permissions
 
@@ -47,9 +49,9 @@ Do not place symlinks inside synced trees (`/data/attachments`,
 
 The image is single-uid by design and needs **no capabilities**. It is not a
 legacy capability or multi-uid image: `SUPERVISOR_SINGLE_UID`,
-`SUPERVISOR_ENV_FILE`, and `TAILSCALE_USERSPACE` no longer exist and are
-refused as unknown configuration. A runtime that cannot grant capabilities
-(such as most PaaS products) works as long as the kernel supports Landlock
+`SUPERVISOR_ENV_FILE`, and `TAILSCALE_USERSPACE` are not read (the env file
+refuses them; process environment ignores them). A runtime that cannot grant
+capabilities (such as most PaaS products) works as long as the kernel supports Landlock
 and the container can write `/data` and `/state`.
 
 If the kernel lacks Landlock, child spawn fails closed with an error and boot
@@ -61,8 +63,8 @@ exits 1.
 2. Stop the container cleanly (`podman stop --time 180`); the supervisor runs
    final persistence within its shutdown budget.
 3. Recreate the container with the same volumes and env file.
-4. Verify `vh-supervisor --healthcheck` / `GET /alive` and inspect the first
-   boot log lines.
+4. Verify `podman exec vaultwarden /entrypoint --healthcheck` / `GET /alive`
+   and inspect the first boot log lines.
 
 The clean-slate supervisor is a **new bucket format**. A legacy supervisor
 image and the clean-slate image do not share env keys, layout paths, manifests,
@@ -92,9 +94,10 @@ Set container stop grace to at least 180 s to allow the bounded shutdown.
 ## Troubleshooting
 
 - **Boot exits 1 with `configuration could not be resolved`.** The message
-  names the key or line: unknown `VH_*` key, legacy `SUPERVISOR_*` key,
-  quoted value in the strict env file, missing identity source, or S3 keys
-  missing an endpoint/bucket/credentials.
+  names the key or line: unknown `VH_*` key, legacy `SUPERVISOR_*` key in the
+  env file, quoted value in the strict env file, missing identity source, or
+  S3 keys missing an endpoint/bucket/credentials. Process environment values
+  outside `VH_*` and `VAULTWARDEN_*` are ignored.
 - **Boot exits 1 with a critical restore failure.** A remote manifest exists
   in the configured bucket/prefix but critical files could not be restored.
   Fix S3 connectivity/credentials or point at the correct bucket/prefix;

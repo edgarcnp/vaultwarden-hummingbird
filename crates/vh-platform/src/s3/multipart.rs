@@ -1,9 +1,12 @@
 //! S3 multipart upload: initiate, per-part retry, complete, and abort cleanup.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use ureq::http::Response;
+use vh_domain::content::ContentHash;
 use vh_domain::ctx::{Cancel, Ctx};
 use vh_domain::ports::StoreError;
 
@@ -169,6 +172,8 @@ impl S3Store {
         key: &str,
         file: &mut File,
         size: u64,
+        expected: &ContentHash,
+        before: &std::fs::Metadata,
         ctx: &Ctx,
     ) -> Result<(), StoreError> {
         validate_key(key)?;
@@ -188,6 +193,7 @@ impl S3Store {
         let upload_id = self.initiate_upload(key, ctx)?;
         let result = (|| -> Result<(), StoreError> {
             let mut parts: Vec<(u32, String)> = Vec::with_capacity(parts_needed as usize);
+            let mut overall = Sha256::new();
             let mut offset = 0u64;
             let mut number = 1u32;
             while offset < size {
@@ -201,6 +207,7 @@ impl S3Store {
                     .map_err(|e| StoreError::Local(format!("cannot seek upload: {e}")))?;
                 file.read_exact(&mut chunk)
                     .map_err(|e| StoreError::Local(format!("cannot read upload: {e}")))?;
+                overall.update(&chunk);
                 let hash = crate::hash::sha256_bytes(&chunk)
                     .map_err(|e| StoreError::Local(e.to_string()))?;
                 let hash_text = hash.as_str().to_owned();
@@ -214,6 +221,26 @@ impl S3Store {
                 number = number.checked_add(1).ok_or_else(|| {
                     StoreError::Permanent("multipart part number overflow".into())
                 })?;
+            }
+            if ctx.check().is_err() {
+                return Err(StoreError::Aborted);
+            }
+            let actual = crate::hash::hex_encode(&overall.finalize());
+            if actual != expected.as_str() {
+                return Err(StoreError::Local("upload hash changed".into()));
+            }
+            let after = file
+                .metadata()
+                .map_err(|e| StoreError::Local(format!("cannot re-inspect upload: {e}")))?;
+            let unchanged = after.dev() == before.dev()
+                && after.ino() == before.ino()
+                && after.len() == size
+                && after.mtime() == before.mtime()
+                && after.mtime_nsec() == before.mtime_nsec()
+                && after.ctime() == before.ctime()
+                && after.ctime_nsec() == before.ctime_nsec();
+            if !unchanged {
+                return Err(StoreError::Local("upload file changed during send".into()));
             }
             self.complete_upload(key, &upload_id, &parts, ctx)?;
             Ok(())

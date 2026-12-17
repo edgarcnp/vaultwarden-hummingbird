@@ -334,6 +334,32 @@ fn adopt_records_bucket_newest_generation_and_allows_future_ticks() {
     make_db(&ol.db_path(), 3);
     let other = engine(&os, &store, &clock);
     assert_eq!(other.adopt(&ctx()).unwrap(), Some(1));
+    let newest_hash = manifest(&store, &ctx())
+        .unwrap()
+        .latest()
+        .unwrap()
+        .hash
+        .clone();
+    let last_sidecars: Vec<String> = std::fs::read_dir(ol.sidecars_dir())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("backup-last-")
+        })
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    assert_eq!(
+        last_sidecars.len(),
+        1,
+        "adopt must record last-hash sidecar"
+    );
+    assert!(
+        last_sidecars[0].contains(newest_hash.as_str()),
+        "adopt last-hash sidecar missing newest hash: {last_sidecars:?}"
+    );
     clock.set(1_700_000_010);
     assert_eq!(
         other.tick(&ctx()),

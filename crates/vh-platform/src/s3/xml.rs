@@ -58,8 +58,10 @@ pub fn parse_list(xml: &str) -> Result<ListPage, String> {
         let size = size_text
             .parse::<u64>()
             .map_err(|_| "invalid object Size".to_string())?;
+        let key = xml_unescape(&key);
+        crate::object_key::validate_key(&key).map_err(|e| e.to_string())?;
         objects.push(ListedObject {
-            key: xml_unescape(&key),
+            key,
             size,
             last_modified: None,
         });
@@ -170,5 +172,18 @@ mod tests {
         assert!(parse_list(empty).is_err());
         let ok = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>abc</NextContinuationToken></ListBucketResult>";
         assert_eq!(parse_list(ok).unwrap().next_token.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn listing_keys_are_validated_after_xml_unescape() {
+        let control = "<ListBucketResult><Contents><Key>bad&#10;key</Key><Size>1</Size></Contents></ListBucketResult>";
+        assert!(parse_list(control).is_err());
+        let huge = format!(
+            "<ListBucketResult><Contents><Key>{}</Key><Size>1</Size></Contents></ListBucketResult>",
+            "k".repeat(1025)
+        );
+        assert!(parse_list(&huge).is_err());
+        let ok = "<ListBucketResult><Contents><Key>team/objects/abc</Key><Size>3</Size></Contents></ListBucketResult>";
+        assert_eq!(parse_list(ok).unwrap().objects[0].key, "team/objects/abc");
     }
 }

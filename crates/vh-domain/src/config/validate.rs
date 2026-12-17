@@ -109,7 +109,10 @@ pub(crate) fn parse_endpoint(
 
 pub(crate) fn parse_bucket(src: &Sources<'_>, errors: &mut Vec<ConfigError>) -> Option<String> {
     let key = "VH_S3_BUCKET";
-    let raw = src.raw(key)?;
+    let Some(raw) = src.raw(key) else {
+        errors.push(ConfigError::new(key, "required when S3 is configured"));
+        return None;
+    };
     if raw.is_empty() {
         errors.push(ConfigError::new(key, "required when S3 is configured"));
         return None;

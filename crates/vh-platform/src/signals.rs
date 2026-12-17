@@ -3,7 +3,7 @@
 //! Signals must be blocked in every supervisor thread before any thread is
 //! spawned. Children unblock their mask in pre_exec, so this mask never leaks
 //! into managed processes.
-use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 
 const STOP_SIGNALS: [Signal; 4] = [
@@ -14,7 +14,10 @@ const STOP_SIGNALS: [Signal; 4] = [
 ];
 
 /// Block stop signals in the calling thread and expose them through signalfd.
-pub struct StopSignals(SignalFd);
+pub struct StopSignals {
+    fd: SignalFd,
+    previous: SigSet,
+}
 
 impl StopSignals {
     pub fn block_current_thread() -> Result<Self, String> {
@@ -22,17 +25,23 @@ impl StopSignals {
         for signal in STOP_SIGNALS {
             set.add(signal);
         }
-        set.thread_block()
+        let previous = set
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
             .map_err(|e| format!("cannot block stop signals: {e}"))?;
-        let fd = SignalFd::with_flags(&set, SfdFlags::SFD_CLOEXEC)
-            .map_err(|e| format!("cannot create signal fd: {e}"))?;
-        Ok(Self(fd))
+        let fd = match SignalFd::with_flags(&set, SfdFlags::SFD_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = previous.thread_set_mask();
+                return Err(format!("cannot create signal fd: {e}"));
+            }
+        };
+        Ok(Self { fd, previous })
     }
 
     /// Block until one of the blocked stop signals arrives.
     pub fn wait_for_signal(&self) -> Result<Signal, String> {
         loop {
-            match self.0.read_signal() {
+            match self.fd.read_signal() {
                 Ok(Some(info)) => {
                     let number = info.ssi_signo as i32;
                     return Signal::try_from(number)
@@ -55,7 +64,8 @@ where
     F: Fn() + Send + 'static,
 {
     let signals = StopSignals::block_current_thread()?;
-    std::thread::Builder::new()
+    let previous = signals.previous;
+    match std::thread::Builder::new()
         .name("vh-signals".into())
         .spawn(move || {
             loop {
@@ -65,7 +75,11 @@ where
                 }
                 on_signal();
             }
-        })
-        .map_err(|e| format!("cannot start signal thread: {e}"))?;
-    Ok(())
+        }) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = previous.thread_set_mask();
+            Err(format!("cannot start signal thread: {e}"))
+        }
+    }
 }

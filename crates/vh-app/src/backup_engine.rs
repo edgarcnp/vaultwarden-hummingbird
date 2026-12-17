@@ -165,6 +165,34 @@ impl<'a> BackupEngine<'a> {
             .map_err(OpError::Failed)
     }
 
+    /// Delete backup objects no longer referenced by the remote manifest, so
+    /// failed manifest publishes and interrupted eviction cleanups do not
+    /// accumulate objects forever.
+    fn cleanup_unreferenced_objects(
+        &self,
+        manifest: Option<&BackupManifest>,
+        ctx: &Ctx,
+    ) -> Result<(), OpError> {
+        let prefix = self.key("backup/objects/");
+        let listed = self.store.list(&prefix, ctx)?;
+        let referenced: std::collections::BTreeSet<&str> = manifest
+            .into_iter()
+            .flat_map(|manifest| manifest.entries())
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let stale: Vec<String> = listed
+            .into_iter()
+            .filter_map(|object| {
+                let id = object.key.strip_prefix(&prefix)?;
+                (!referenced.contains(id)).then_some(object.key)
+            })
+            .collect();
+        if !stale.is_empty() {
+            self.store.delete_many(&stale, ctx)?;
+        }
+        Ok(())
+    }
+
     /// Adopt the bucket's newest backup generation as local lineage.
     pub fn adopt(&self, ctx: &Ctx) -> Result<Option<u64>, String> {
         if ctx.check().is_err() {
@@ -177,8 +205,13 @@ impl<'a> BackupEngine<'a> {
         let Some(generation) = adopt_generation(manifest.as_ref().map(|m| &m.manifest)) else {
             return Ok(None);
         };
+        let last_hash = manifest
+            .as_ref()
+            .and_then(|m| m.manifest.latest())
+            .map(|entry| entry.hash.clone());
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3)?;
         sidecars.lineage = Some(generation);
+        sidecars.last_hash = last_hash;
         sidecars.save(&self.layout, self.s3, ctx)?;
         Ok(Some(generation))
     }
@@ -196,7 +229,7 @@ impl<'a> BackupEngine<'a> {
             return Err(OpError::Aborted);
         }
         let db_path = self.layout.db_path();
-        let db_empty = sqlite::is_empty(&db_path)
+        let db_empty = sqlite::is_empty(&db_path, ctx)
             .map_err(|e| OpError::Failed(format!("cannot inspect database: {e}")))?;
         if db_empty {
             return Ok(BackupOutcome::EmptyDatabase);
@@ -226,6 +259,7 @@ impl<'a> BackupEngine<'a> {
         let local_dump = DumpFingerprint { hash, size };
 
         let remote_manifest = self.read_manifest(ctx)?;
+        self.cleanup_unreferenced_objects(remote_manifest.as_ref().map(|m| &m.manifest), ctx)?;
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3).map_err(OpError::Failed)?;
         if let Some(intent) = load_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)? {
             let accepted = remote_manifest
@@ -337,7 +371,17 @@ impl<'a> BackupEngine<'a> {
                         "remote backup manifest changed concurrently; retry backup".into(),
                     ));
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    if let Err(save_err) = previous_sidecars.save_exact(&self.layout, self.s3) {
+                        eprintln!(
+                            "supervisor: cannot restore backup sidecars after failure: {save_err}"
+                        );
+                        return Ok(BackupOutcome::Failed(format!(
+                            "backup manifest publish failed: {err}; sidecar rollback failed: {save_err}"
+                        )));
+                    }
+                    return Err(err.into());
+                }
             }
         }
         if !plan.evicted.is_empty() {
@@ -366,7 +410,7 @@ impl<'a> BackupEngine<'a> {
             return Err(OpError::Aborted);
         }
         let db_path = self.layout.db_path();
-        let local_empty = sqlite::is_empty(&db_path)
+        let local_empty = sqlite::is_empty(&db_path, ctx)
             .map_err(|e| OpError::Failed(format!("cannot inspect database: {e}")))?;
         if !local_empty {
             return Ok(RestoreOutcome::NotNeeded);
@@ -412,7 +456,8 @@ impl<'a> BackupEngine<'a> {
                             CandidateVerdict::Invalid
                         }
                         Err(ImportError::Local) => {
-                            clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
+                            // Keep the intent: import may have published the database before a
+                            // local sync error, and the next tick reconciles lineage from it.
                             CandidateVerdict::LocalFailure
                         }
                         Err(ImportError::Aborted) => {

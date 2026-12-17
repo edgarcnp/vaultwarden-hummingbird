@@ -56,9 +56,13 @@ fn not_zero(duration: Duration) -> Duration {
     }
 }
 
+fn capped_timeout(default: Duration, remaining: Option<Duration>) -> Duration {
+    not_zero(remaining.map_or(default, |left| left.min(default)))
+}
+
 fn with_budget<B>(builder: ureq::RequestBuilder<B>, ctx: &Ctx) -> ureq::RequestBuilder<B> {
     let remaining = ctx.remaining();
-    let cap = |default: Duration| not_zero(remaining.map_or(default, |r| r.min(default)));
+    let cap = |default: Duration| capped_timeout(default, remaining);
     builder
         .config()
         .timeout_resolve(Some(cap(TIMEOUT_CONNECT)))
@@ -70,7 +74,7 @@ fn with_budget<B>(builder: ureq::RequestBuilder<B>, ctx: &Ctx) -> ureq::RequestB
         .timeout_per_read(Some(cap(TIMEOUT_RECV_RESPONSE)))
         .timeout_per_write(Some(cap(TIMEOUT_SEND_REQUEST)))
         .timeout_per_call(Some(cap(TIMEOUT_PER_CALL)))
-        .timeout_global(Some(not_zero(remaining.unwrap_or(TIMEOUT_GLOBAL))))
+        .timeout_global(Some(capped_timeout(TIMEOUT_GLOBAL, remaining)))
         .build()
 }
 
@@ -83,7 +87,7 @@ impl S3Store {
         let mut tls = TlsConfig::builder().provider(TlsProvider::Rustls);
         tls = tls.unversioned_rustls_crypto_provider(tls_provider());
         if let Some(ca) = s3.ca_file() {
-            let bytes = crate::fs::read_capped(ca, CA_CAP)
+            let bytes = crate::fs::read_capped_anchored(ca, CA_CAP)
                 .map_err(|e| format!("cannot read S3 CA bundle: {e}"))?;
             let mut certs: Vec<Certificate<'static>> = Vec::new();
             for item in ureq::tls::parse_pem(&bytes) {
@@ -447,8 +451,26 @@ impl ObjectStore for S3Store {
 
 #[cfg(test)]
 mod tests {
-    use super::tls_provider;
+    use super::{TIMEOUT_GLOBAL, capped_timeout, tls_provider};
     use rustls::NamedGroup;
+    use std::time::Duration;
+
+    #[test]
+    fn request_budget_timeouts_are_capped_by_the_global_limit() {
+        assert_eq!(capped_timeout(TIMEOUT_GLOBAL, None), TIMEOUT_GLOBAL);
+        assert_eq!(
+            capped_timeout(TIMEOUT_GLOBAL, Some(Duration::from_secs(3600))),
+            TIMEOUT_GLOBAL
+        );
+        assert_eq!(
+            capped_timeout(TIMEOUT_GLOBAL, Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            capped_timeout(TIMEOUT_GLOBAL, Some(Duration::ZERO)),
+            Duration::from_millis(1)
+        );
+    }
 
     #[test]
     fn tls_provider_offers_post_quantum_key_exchange() {
