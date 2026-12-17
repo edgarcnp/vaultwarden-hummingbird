@@ -1,5 +1,6 @@
 .git
-supervisor/target
+target
+supervisor
 *.md
 compose.yaml
 .env

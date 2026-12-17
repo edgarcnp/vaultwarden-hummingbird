@@ -93,22 +93,17 @@ RUN ARCH="${TARGETARCH:-$(uname -m)}" \
 FROM ${BUILDER_IMAGE} AS supervisor
 # TARGETARCH is BuildKit-predefined; uname fallback for non-BuildKit builders
 ARG TARGETARCH
-# ureq 3.6 defaults its rustls provider to aws-lc-rs, whose C sources build
-# with CMake. The builder image ships gcc/make but not cmake; this stays in
-# the build stage and never reaches the runtime image.
-# hadolint ignore=DL3041
-RUN dnf -y install cmake && dnf clean all
 WORKDIR /src
-COPY supervisor/Cargo.toml supervisor/Cargo.lock ./
-COPY supervisor/src ./src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 # x86-64-v2 = RHEL 9 baseline (same tuning as the vaultwarden stage).
-# --locked: fail closed on lockfile drift
+# --locked: fail closed on lockfile drift. The clean-slate supervisor uses
+# rustls ring (no aws-lc-rs/cmake) and bundled SQLite through gcc/cc.
 RUN case "${TARGETARCH:-$(uname -m)}" in \
         amd64|x86_64) export RUSTFLAGS="-Ctarget-cpu=x86-64-v2" ;; \
     esac \
- && cargo build --release --locked \
- && cp target/release/supervisor /out-supervisor \
- && cp target/release/supervisor-probe /out-supervisor-probe
+ && cargo build --release --locked -p vh-supervisor \
+ && cp target/release/vh-supervisor /out-vh-supervisor
 
 # STAGE 3 — VAULTWARDEN: built from source, SQLite-only
 # Maintenance note: keep comments outside RUN chains — a '#' after '\'
@@ -141,7 +136,6 @@ RUN tar -xzf vw.tar.gz --strip-components=1 && rm vw.tar.gz \
 FROM ${RUNTIME_IMAGE} AS runtime
 ARG VW_VERSION
 ARG TAILSCALE_VERSION
-ARG VAULTWARDEN_WEB_VAULT
 
 # IMAGE METADATA — override the base image's labels, which otherwise keep
 # describing the Hummingbird base (its version, commit, and build date).
@@ -164,8 +158,7 @@ LABEL org.opencontainers.image.title="vaultwarden-hummingbird" \
 # Zoneinfo keeps TZ useful.
 COPY --from=vw-build /usr/share/zoneinfo /usr/share/zoneinfo
 
-COPY --from=supervisor /out-supervisor /entrypoint
-COPY --from=supervisor /out-supervisor-probe /usr/local/bin/supervisor-probe
+COPY --from=supervisor /out-vh-supervisor /entrypoint
 COPY --from=fetch /out/tailscale /usr/local/bin/tailscale
 COPY --from=fetch /out/tailscaled /usr/local/bin/tailscaled
 COPY --from=vw-build /out-vaultwarden /vaultwarden
@@ -173,32 +166,18 @@ COPY --from=vw-build /out-vaultwarden /vaultwarden
 COPY --from=fetch /out/web-vault /web-vault
 COPY --from=fetch --chown=65532:65532 /data /data
 
-# RUNTIME DEFAULTS — plain upstream names: the image-default layer, not
-# user config (that flows via the dotenv file). The child environment is
-# default-deny, so the supervisor re-applies these to vaultwarden at spawn
-# (IMAGE_DEFAULTS in supervisor/src/runtime/services/vaultwarden.rs); keep
-# the two lists in sync. ROCKET_ADDRESS is also hard-pinned to 127.0.0.1 by
-# the supervisor at spawn (defense in depth: the image default must not
-# reintroduce a 0.0.0.0 API listener if run without the supervisor).
-# WEB_VAULT_ENABLED is likewise re-derived by the supervisor from the baked
-# folder, so an API-only build stays API-only under the supervisor too.
-# Volatile storage: pointing /data at tmpfs (or running without a volume)
-# loses everything on exit. vaultwarden's upstream
-# I_REALLY_WANT_VOLATILE_STORAGE gate only flags Docker/Podman's 64-character
-# anonymous volume (verified against the 1.37.5 source: a manual tmpfs /data
-# boots clean, no refusal, no warning) — the safety net here
-# is the supervisor's state sync + DB backup, not the vault's own check.
+# RUNTIME DEFAULTS — the clean-slate supervisor pins Vaultwarden's child
+# environment in code (IMAGE_DEFAULTS in crates/vh-app/src/services.rs):
+# DATA_FOLDER, ROCKET_ADDRESS/PORT, WEB_VAULT_FOLDER/ENABLED, ORG/USER
+# attachment limits, ORG_CREATION_USERS, SIGNUPS_ALLOWED, ENABLE_DB_WAL,
+# and TZ. It reads only VH_* and VAULTWARDEN_* from the process
+# environment. The image defaults to single-uid mode so it runs without
+# capabilities (including on Render): supervisor and both children share
+# uid/gid 65532, and the operator can override VH_SINGLE_UID at runtime.
+# Keep TZ=UTC as the baseline value for child processes.
 
-ENV DATA_FOLDER=/data \
-    ENABLE_DB_WAL=true \
-    ORG_ATTACHMENT_LIMIT=0 \
-    ORG_CREATION_USERS=all \
-    ROCKET_ADDRESS=127.0.0.1 \
-    SIGNUPS_ALLOWED=true \
-    TZ=UTC \
-    USER_ATTACHMENT_LIMIT=0 \
-    WEB_VAULT_ENABLED=${VAULTWARDEN_WEB_VAULT} \
-    WEB_VAULT_FOLDER=/web-vault
+ENV TZ=UTC \
+    VH_SINGLE_UID=true
 
 # HARDENING — the base runtime ships a shell, the openssl CLI, and a
 # coreutils set, but the supervisor and both children only ever exec their
@@ -207,22 +186,19 @@ ENV DATA_FOLDER=/data \
 # the shell itself). The base image runs as 65532, so escalate only for
 # this build step; USER 65532:65532 below restores the runtime identity.
 #
-# VOLUME LAYOUT — /data is the vault's writable volume (0770, group 65532):
-# the vault runs as 65533:65532 and reaches it through the shared group.
-# /state is supervisor-only (2710, owner 65532, group tailscale 65531):
-# group traverse, no list, so the tailscaled uid can reach only its own
-# subtree. /state/tailscale (2770) holds the identity, cert cache, and
-# LocalAPI socket; /state/tailscale-state is a supervisor-created link used
-# only for `tailscaled --state` so Tailscale does not chmod the real tree.
-# The supervisor joins group 65531 for access. The vault is not in that
-# group and cannot traverse /state.
+# VOLUME LAYOUT — single-uid default: /data is the vault's writable volume
+# (0770), /state is the supervisor's control root (0710), and /state/node
+# holds tailscaled state/certs/socket while /state/control holds the fixed
+# env file, sidecars, and staging. All are owned by 65532:65532; the
+# supervisor creates the lower directories with their fixed modes at boot.
+# Single-uid means file permissions alone do not isolate the vault from
+# /state/control; per-process allowlist isolation is a separate follow-up.
 USER 0
-RUN mkdir -p /state/tailscale \
- && chown 65532:65532 /data \
- && chown 65532:65531 /state /state/tailscale \
+RUN mkdir -p /state/node /state/control \
+ && chown 65532:65532 /data /state /state/node /state/control \
  && chmod 0770 /data \
- && chmod 2710 /state \
- && chmod 2770 /state/tailscale \
+ && chmod 0710 /state \
+ && chmod 0700 /state/node /state/control \
  && rm -f \
         /usr/bin/bash /usr/bin/sh /usr/bin/openssl \
         /usr/bin/base64 /usr/bin/cat /usr/bin/chmod /usr/bin/chown \

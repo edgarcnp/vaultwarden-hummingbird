@@ -273,15 +273,20 @@ once; run `vh-supervisor --healthcheck` and verify logs.
 
 ## Production assumptions and known gaps
 
-- The default multi-uid mode drops children to constants `65531:65531`
-  (tailscaled) and `65533:65532` (Vaultwarden) and expects the container
-  runtime to grant `SETUID`, `SETGID`, and `KILL` (plus whatever is needed
-  to read supervisor-owned state for sync). The new layout preparation only
-  sets modes; it does not chown directories or join supplementary groups.
-  Multi-uid production packaging and real-process verification remain open.
-  `VH_SINGLE_UID=true` avoids credential changes but puts the vault in the
-  supervisor uid, so the platform/file permissions must keep
-  `/state/control/env` and `/state/control` private from untrusted code.
+- The Containerfile defaults to `VH_SINGLE_UID=true` for
+  capability-free runtimes such as Render: supervisor and both children run
+  as 65532 with `/data` `0770`, `/state` `0710`, and `/state/node` and
+  `/state/control` `0700`. File permissions alone do not isolate the vault
+  from `/state/control/env` or node state in this mode; per-process
+  visibility allowlists (such as Landlock restrictions applied in child
+  `pre_exec`) are not implemented yet, so single-uid relies on the platform
+  boundary until then.
+- Multi-uid mode drops children to constants `65531:65531` (tailscaled) and
+  `65533:65532` (Vaultwarden) and expects the container runtime to grant
+  `SETUID`, `SETGID`, and `KILL` (plus whatever is needed to read
+  supervisor-owned state for sync). The new layout preparation only sets
+  modes; it does not chown directories or join supplementary groups, so
+  multi-uid production packaging and real-process verification remain open.
 - S3 object uploads are whole-request streaming (no multipart uploads), and
   delete-many is sequential. Network calls are bounded by connect/body
   timeouts; cancellation is checked around requests and while streaming, not
