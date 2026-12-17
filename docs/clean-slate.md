@@ -1,7 +1,7 @@
 # Clean-slate supervisor and migration
 
-The root Cargo workspace (`wh-domain`, `wh-platform`, `wh-app`,
-`wh-supervisor`) is a clean-slate replacement for the legacy `supervisor/`
+The root Cargo workspace (`vh-domain`, `vh-platform`, `vh-app`,
+`vh-supervisor`) is a clean-slate replacement for the legacy `supervisor/`
 implementation. It has new `VH_*` configuration, a fixed layout, and new
 bucket/local sidecar formats. Legacy keys, bucket layouts, and sidecars are
 not read. Plan a cutover to a fresh bucket prefix or bucket.
@@ -228,7 +228,7 @@ contains new-format backups.
 - The gate binds the public port and answers only `GET /alive`: `200`
   when the loopback vault probe succeeds, `503` when it fails, and `403`
   for other methods/paths, with no response body. It caps handlers, request
-  head size/time, and caches liveness briefly. `wh-supervisor --healthcheck`
+  head size/time, and caches liveness briefly. `vh-supervisor --healthcheck`
   probes the gate on loopback within 6 seconds and exits 0/1. Unknown or
   extra arguments exit 2 before any boot side effect.
 - SIGTERM, SIGINT, SIGHUP, and SIGQUIT are blocked in the supervisor thread
@@ -269,7 +269,7 @@ Suggested cutover: stop the old container; copy local data into the new fixed
 layout; adapt the env file; point `VH_S3_*` at a fresh prefix; start with
 `VH_BACKUP_ENABLED=true` and watch the first dump/push; if backing up an
 already populated bucket of new-format backups, use `VH_BACKUP_ADOPT=true`
-once; run `wh-supervisor --healthcheck` and verify logs.
+once; run `vh-supervisor --healthcheck` and verify logs.
 
 ## Production assumptions and known gaps
 

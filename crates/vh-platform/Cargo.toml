@@ -1,0 +1,14 @@
+[package]
+name = "vh-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+vh-domain.workspace = true
+nix.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+rustls.workspace = true

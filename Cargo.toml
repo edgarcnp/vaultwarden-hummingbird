@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/wh-domain",
-    "crates/wh-platform",
-    "crates/wh-app",
-    "crates/wh-supervisor",
+    "crates/vh-domain",
+    "crates/vh-platform",
+    "crates/vh-app",
+    "crates/vh-supervisor",
 ]
 exclude = ["supervisor"]
 
@@ -15,9 +15,9 @@ rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
-wh-domain = { path = "crates/wh-domain" }
-wh-platform = { path = "crates/wh-platform" }
-wh-app = { path = "crates/wh-app" }
+vh-domain = { path = "crates/vh-domain" }
+vh-platform = { path = "crates/vh-platform" }
+vh-app = { path = "crates/vh-app" }
 nix = { version = "0.32.0", default-features = false, features = ["signal", "user", "dir", "poll"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }

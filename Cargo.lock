@@ -419,6 +419,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "vh-app"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "vh-domain",
+ "vh-platform",
+]
+
+[[package]]
+name = "vh-domain"
+version = "0.1.0"
+
+[[package]]
+name = "vh-platform"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "rusqlite",
+ "rustls",
+ "sha2",
+ "ureq",
+ "vh-domain",
+]
+
+[[package]]
+name = "vh-supervisor"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "vh-app",
+ "vh-domain",
+ "vh-platform",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -431,42 +467,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "wh-app"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "serde_json",
- "wh-domain",
- "wh-platform",
-]
-
-[[package]]
-name = "wh-domain"
-version = "0.1.0"
-
-[[package]]
-name = "wh-platform"
-version = "0.1.0"
-dependencies = [
- "nix",
- "rusqlite",
- "rustls",
- "sha2",
- "ureq",
- "wh-domain",
-]
-
-[[package]]
-name = "wh-supervisor"
-version = "0.1.0"
-dependencies = [
- "nix",
- "wh-app",
- "wh-domain",
- "wh-platform",
 ]
 
 [[package]]

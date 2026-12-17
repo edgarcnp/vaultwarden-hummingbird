@@ -1,0 +1,16 @@
+[package]
+name = "vh-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vh-supervisor"
+path = "src/main.rs"
+
+[dependencies]
+vh-domain.workspace = true
+vh-platform.workspace = true
+vh-app.workspace = true
+nix.workspace = true
