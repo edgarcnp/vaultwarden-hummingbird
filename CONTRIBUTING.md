@@ -17,6 +17,8 @@ Before opening a pull request:
    wiring.
 3. Keep version `ARG` lines byte-for-byte as Renovate expects them, and run
    `scripts/update-pins.sh` after a version bump.
-4. Update the README or `docs/` in the same change when user-visible behavior
+4. For a release tag, update the workspace version in `Cargo.toml`, refresh
+   `Cargo.lock` so package versions match, and commit both before tagging.
+5. Update the README or `docs/` in the same change when user-visible behavior
    changes.
-5. Describe what changed and why in the pull request.
+6. Describe what changed and why in the pull request.

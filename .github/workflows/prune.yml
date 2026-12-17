@@ -21,7 +21,9 @@ on:
 # Two prunes at once would race on the same versions, and a cancelled run can
 # leave half a release behind.
 concurrency:
-  group: prune
+  # Shared with Publish: a manual prune and a release prune delete from the
+  # same package version list and must never run concurrently.
+  group: publish
   cancel-in-progress: false
 
 permissions:

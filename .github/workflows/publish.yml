@@ -11,7 +11,7 @@ on:
       prune_dry_run:
         description: Run the retention prune as a dry run (delete nothing)
         type: boolean
-        default: false
+        default: true
   push:
     tags:
       - "v*"

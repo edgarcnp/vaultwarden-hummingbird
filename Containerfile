@@ -96,6 +96,10 @@ ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# aws-lc-sys (rustls provider) configures with CMake and builds through the
+# native toolchain; the builder image does not ship cmake. Build stage only.
+# hadolint ignore=DL3041
+RUN dnf -y install cmake make && dnf clean all
 # x86-64-v2 = RHEL 9 baseline (same tuning as the vaultwarden stage).
 # --locked: fail closed on lockfile drift. The clean-slate supervisor uses
 # rustls with the aws-lc-rs provider (hybrid post-quantum key exchange) and
