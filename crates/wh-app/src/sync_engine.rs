@@ -10,8 +10,8 @@ use wh_domain::ports::{Expect, ObjectStore, StoreError};
 use wh_domain::sync::{PushInput, PushRefusal, SyncManifest, Tombstones, plan_push};
 use wh_domain::time::Clock;
 use wh_platform::fs;
-use wh_platform::hash::sha256_bytes;
 
+use crate::identity::sidecar_identity;
 use crate::scan::{MAX_OBJECT_BYTES, ScanError, scan_local};
 use crate::sync_sidecars::SyncSidecars;
 
@@ -71,10 +71,7 @@ impl<'a> SyncEngine<'a> {
         let s3 = settings
             .s3()
             .ok_or_else(|| "state sync requires S3 configuration".to_string())?;
-        let identity = format!("{}\n{}\n{}", s3.endpoint(), s3.bucket(), s3.prefix());
-        let digest = sha256_bytes(identity.as_bytes())
-            .map_err(|e| format!("cannot compute sidecar identity: {e}"))?;
-        let sidecar_id: String = digest.as_str().chars().take(16).collect();
+        let sidecar_id = sidecar_identity(s3)?;
         Ok(Self {
             layout: settings.layout().clone(),
             s3,

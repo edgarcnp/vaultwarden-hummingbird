@@ -9,3 +9,6 @@ license.workspace = true
 wh-domain.workspace = true
 wh-platform.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

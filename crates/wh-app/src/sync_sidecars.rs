@@ -5,7 +5,9 @@ use wh_domain::ctx::Ctx;
 use wh_domain::paths::{Layout, RelativePath};
 use wh_domain::sidecar::PathSet;
 use wh_domain::time::Timestamp;
-use wh_platform::fs::{self, FsError};
+use wh_platform::fs;
+
+use crate::sidecar_io::{read_optional, write_if_changed};
 
 const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 const INCOMPLETE_HEADER: &str = "wh-incomplete-v1";
@@ -58,16 +60,8 @@ impl SyncSidecars {
     }
 }
 
-fn read_optional(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read_capped(path, SIDECAR_MAX_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot read sidecar: {e}")),
-    }
-}
-
 fn load_set(path: &std::path::Path, header: &str, name: &str) -> Result<PathSet, String> {
-    let Some(bytes) = read_optional(path)? else {
+    let Some(bytes) = read_optional(path, SIDECAR_MAX_BYTES)? else {
         return Ok(PathSet::new());
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name} sidecar is not UTF-8"))?;
@@ -76,7 +70,7 @@ fn load_set(path: &std::path::Path, header: &str, name: &str) -> Result<PathSet,
 }
 
 fn load_missing(path: &std::path::Path) -> Result<BTreeMap<RelativePath, Timestamp>, String> {
-    let Some(bytes) = read_optional(path)? else {
+    let Some(bytes) = read_optional(path, SIDECAR_MAX_BYTES)? else {
         return Ok(BTreeMap::new());
     };
     let raw: BTreeMap<String, u64> =
@@ -96,13 +90,4 @@ fn encode_missing(map: &BTreeMap<RelativePath, Timestamp>) -> Result<Vec<u8>, St
         raw.insert(path.as_str().to_owned(), ts.as_unix());
     }
     serde_json::to_vec(&raw).map_err(|e| format!("cannot encode missing sidecar: {e}"))
-}
-
-fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    match read_optional(path) {
-        Ok(Some(existing)) if existing == bytes => return Ok(()),
-        Ok(_) => {}
-        Err(_) => {}
-    }
-    fs::write_atomic(path, bytes, 0o600).map_err(|e| format!("cannot write sidecar: {e}"))
 }
