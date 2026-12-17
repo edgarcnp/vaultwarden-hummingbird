@@ -6,4 +6,5 @@ pub mod hash;
 pub mod memory_store;
 pub mod process;
 pub mod s3;
+pub mod signals;
 pub mod sqlite;
