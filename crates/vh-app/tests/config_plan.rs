@@ -9,7 +9,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wh-config-{}-{}-{}",
+        "vh-config-{}-{}-{}",
         name,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

@@ -202,7 +202,7 @@ fn store(server: &FakeS3) -> S3Store {
         ("VH_S3_ACCESS_KEY".into(), "AKIA".into()),
         ("VH_S3_SECRET_KEY".into(), "secret".into()),
     ];
-    let layout = Layout::new("/tmp/wh-s3-data", "/tmp/wh-s3-state");
+    let layout = Layout::new("/tmp/vh-s3-data", "/tmp/vh-s3-state");
     let settings = resolve(&pairs, &[], layout).expect("config");
     S3Store::new(settings.s3().unwrap(), Arc::new(TestClock)).expect("store")
 }
@@ -217,7 +217,7 @@ fn sha(bytes: &[u8]) -> ContentHash {
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wh-s3-{}-{}-{}",
+        "vh-s3-{}-{}-{}",
         name,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

@@ -79,7 +79,7 @@ fn spawn_clears_inherited_env_and_grants_only_spec_env() {
     let mut s = spec("/bin/sh", &["-c", "printf '%s' \"$ONLY|$HOME\""]);
     s.env.insert("ONLY".into(), "yes".into());
     let out_path = std::env::temp_dir().join(format!(
-        "wh-proc-env-{}-{:?}.out",
+        "vh-proc-env-{}-{:?}.out",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -99,7 +99,7 @@ fn spawn_clears_inherited_env_and_grants_only_spec_env() {
 fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
     let host = SystemProcessHost;
     let out_path = std::env::temp_dir().join(format!(
-        "wh-proc-nnp-{}-{:?}.out",
+        "vh-proc-nnp-{}-{:?}.out",
         std::process::id(),
         std::thread::current().id()
     ));

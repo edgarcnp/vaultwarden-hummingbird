@@ -50,7 +50,7 @@ impl ProcessHost for SystemProcessHost {
         let shared: SharedStatus = Arc::new((Mutex::new(None), Condvar::new()));
         let watcher_shared = Arc::clone(&shared);
         std::thread::Builder::new()
-            .name(format!("wh-child-{pid}"))
+            .name(format!("vh-child-{pid}"))
             .spawn(move || {
                 let result = child
                     .wait()

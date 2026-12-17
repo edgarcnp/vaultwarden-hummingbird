@@ -26,7 +26,7 @@ fn ctx() -> Ctx {
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wh-sync-{}-{}-{}",
+        "vh-sync-{}-{}-{}",
         name,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

@@ -1,7 +1,7 @@
 //! Lineage sidecar codec and continuity verdict.
 use crate::sidecar::CodecError;
 
-pub const LINEAGE_HEADER: &str = "wh-lineage-v1";
+pub const LINEAGE_HEADER: &str = "vh-lineage-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineageVerdict {

@@ -12,7 +12,7 @@ fn ctx() -> Ctx {
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wh-store-{}-{}-{}",
+        "vh-store-{}-{}-{}",
         name,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

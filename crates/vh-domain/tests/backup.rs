@@ -71,7 +71,7 @@ fn manifest_round_trips_strictly_and_orders_by_generation() {
     let encoded = m.encode();
     assert_eq!(
         encoded,
-        format!("wh-backup-v1\n1 db-1 10 {}\n2 db-2 20 {}\n", h('a'), h('b'))
+        format!("vh-backup-v1\n1 db-1 10 {}\n2 db-2 20 {}\n", h('a'), h('b'))
     );
     let decoded = BackupManifest::decode(&encoded, 4096).unwrap();
     assert_eq!(decoded, m);
@@ -81,14 +81,14 @@ fn manifest_round_trips_strictly_and_orders_by_generation() {
     assert_eq!(newest, vec![2, 1]);
     for bad in [
         "".to_string(),
-        "wh-backup-v2\n".to_string(),
-        format!("wh-backup-v1\n0 db-1 10 {}\n", h('a')),
-        format!("wh-backup-v1\n1 db-1 {}\n", h('a')),
-        format!("wh-backup-v1\n2 db-2 10 {}\n1 db-1 10 {}\n", h('a'), h('b')),
-        format!("wh-backup-v1\n1 UPPER 10 {}\n", h('a')),
-        format!("wh-backup-v1\n1 db-1 10 {}\n2 db-1 10 {}\n", h('a'), h('b')),
-        format!("wh-backup-v1\n1 db-1 nope {}\n", h('a')),
-        format!("wh-backup-v1\n1 db-1 10 {}\n\n", h('a')),
+        "vh-backup-v2\n".to_string(),
+        format!("vh-backup-v1\n0 db-1 10 {}\n", h('a')),
+        format!("vh-backup-v1\n1 db-1 {}\n", h('a')),
+        format!("vh-backup-v1\n2 db-2 10 {}\n1 db-1 10 {}\n", h('a'), h('b')),
+        format!("vh-backup-v1\n1 UPPER 10 {}\n", h('a')),
+        format!("vh-backup-v1\n1 db-1 10 {}\n2 db-1 10 {}\n", h('a'), h('b')),
+        format!("vh-backup-v1\n1 db-1 nope {}\n", h('a')),
+        format!("vh-backup-v1\n1 db-1 10 {}\n\n", h('a')),
     ] {
         assert!(
             BackupManifest::decode(&bad, 4096).is_err(),
@@ -124,19 +124,19 @@ fn retain_keeps_newest_and_returns_evicted_in_oldest_first_order() {
 
 #[test]
 fn lineage_codec_is_strict() {
-    assert_eq!(encode_lineage(42), "wh-lineage-v1\n42\n");
-    assert_eq!(decode_lineage("wh-lineage-v1\n42\n", 64).unwrap(), 42);
+    assert_eq!(encode_lineage(42), "vh-lineage-v1\n42\n");
+    assert_eq!(decode_lineage("vh-lineage-v1\n42\n", 64).unwrap(), 42);
     for bad in [
         "",
-        "wh-lineage-v1\n",
+        "vh-lineage-v1\n",
         "wrong\n42\n",
-        "wh-lineage-v1\nnope\n",
-        "wh-lineage-v1\n42\n43\n",
-        "wh-lineage-v1\n42\n\n",
+        "vh-lineage-v1\nnope\n",
+        "vh-lineage-v1\n42\n43\n",
+        "vh-lineage-v1\n42\n\n",
     ] {
         assert!(decode_lineage(bad, 1024).is_err(), "accepted {bad:?}");
     }
-    assert!(decode_lineage("wh-lineage-v1\n42\n", 5).is_err());
+    assert!(decode_lineage("vh-lineage-v1\n42\n", 5).is_err());
 }
 
 #[test]

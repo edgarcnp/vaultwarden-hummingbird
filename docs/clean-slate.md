@@ -132,10 +132,10 @@ baseline environment is limited to proxy variables, `SSL_CERT_FILE`,
 ## Bucket layout (prefix `P`)
 
 ```text
-P/manifest                       wh-sync-v1, last pushed sync set
-P/tombstones                     wh-tomb-v1, deletable path tombstones
+P/manifest                       vh-sync-v1, last pushed sync set
+P/tombstones                     vh-tomb-v1, deletable path tombstones
 P/objects/<sha256>               immutable content-addressed objects
-P/backup/manifest                wh-backup-v1, retained SQLite dumps
+P/backup/manifest                vh-backup-v1, retained SQLite dumps
 P/backup/objects/<backup-id>     SQLite dump object
 ```
 
@@ -149,14 +149,14 @@ listing as the restore authority.
 Sync manifest:
 
 ```text
-wh-sync-v1
+vh-sync-v1
 <sha256> <size> <logical path>
 ```
 
 Tombstones:
 
 ```text
-wh-tomb-v1
+vh-tomb-v1
 <deleted_at_unix> <sha256> <size> <logical path>
 ```
 
@@ -171,7 +171,7 @@ than four entries.
 ### Backup formats
 
 ```text
-wh-backup-v1
+vh-backup-v1
 <generation> <backup-id> <size> <sha256>
 ```
 
@@ -194,11 +194,11 @@ An identity string is the first 16 hex characters of
 
 | File | Format |
 | --- | --- |
-| `incomplete-<id>.set` | `wh-incomplete-v1`, one logical path per line. |
-| `repair-<id>.set` | `wh-repair-v1`, one logical path per line. |
+| `incomplete-<id>.set` | `vh-incomplete-v1`, one logical path per line. |
+| `repair-<id>.set` | `vh-repair-v1`, one logical path per line. |
 | `missing-<id>.json` | JSON object mapping logical path to first-missing Unix seconds. |
-| `backup-lineage-<id>.txt` | `wh-lineage-v1` then one generation line. |
-| `backup-last-<id>.txt` | `wh-backup-last-v1` then one SHA-256 line. |
+| `backup-lineage-<id>.txt` | `vh-lineage-v1` then one generation line. |
+| `backup-last-<id>.txt` | `vh-backup-last-v1` then one SHA-256 line. |
 
 The identity excludes credentials but includes endpoint, bucket, and prefix.
 Changing any of those makes a fresh sidecar identity; old sidecars are left

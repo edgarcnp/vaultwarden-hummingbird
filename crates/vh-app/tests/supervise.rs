@@ -26,7 +26,7 @@ impl Clock for TestClock {
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wh-sup-{}-{}-{}",
+        "vh-sup-{}-{}-{}",
         name,
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

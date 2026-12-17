@@ -10,7 +10,7 @@ use crate::identity::sidecar_identity;
 use crate::sidecar_io::{read_optional, write_if_changed};
 
 const MAX_BYTES: usize = 1024 * 1024;
-const LAST_HEADER: &str = "wh-backup-last-v1";
+const LAST_HEADER: &str = "vh-backup-last-v1";
 
 #[derive(Debug, Default)]
 pub struct BackupSidecars {

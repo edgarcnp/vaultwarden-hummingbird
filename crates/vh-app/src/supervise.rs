@@ -150,7 +150,7 @@ impl Supervisor {
         })?;
         let vault_addr = SocketAddr::from(([127, 0, 0, 1], self.settings.vault_port()));
         std::thread::Builder::new()
-            .name("wh-gate".into())
+            .name("vh-gate".into())
             .spawn(move || gate::serve(listener, Some(vault_addr)))
             .map_err(|e| {
                 log(&format!("cannot start gate thread: {e}"));
@@ -385,7 +385,7 @@ impl Supervisor {
         let watcher_exited = Arc::clone(&exited);
         let tx = self.events_tx.clone();
         std::thread::Builder::new()
-            .name(format!("wh-watch-{name}"))
+            .name(format!("vh-watch-{name}"))
             .spawn(move || {
                 let outcome = loop {
                     match watcher_child.wait(Duration::from_secs(3600)) {

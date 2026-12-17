@@ -5,7 +5,7 @@ use vh_domain::config::{
 use vh_domain::paths::Layout;
 
 fn layout() -> Layout {
-    Layout::new("/tmp/wh-cfg/data", "/tmp/wh-cfg/state")
+    Layout::new("/tmp/vh-cfg/data", "/tmp/vh-cfg/state")
 }
 
 fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -320,17 +320,17 @@ fn s3_endpoint_bucket_prefix_and_region_are_allowlisted() {
 #[test]
 fn ca_file_must_live_in_the_control_directory() {
     let s = ok(
-        &with_s3(&[("VH_S3_CA_FILE", "/tmp/wh-cfg/state/control/ca.pem")]),
+        &with_s3(&[("VH_S3_CA_FILE", "/tmp/vh-cfg/state/control/ca.pem")]),
         &[],
     );
     assert_eq!(
         s.s3().expect("s3").ca_file().map(|p| p.to_str().unwrap()),
-        Some("/tmp/wh-cfg/state/control/ca.pem")
+        Some("/tmp/vh-cfg/state/control/ca.pem")
     );
     for bad in [
         "/etc/ssl/ca.pem",
-        "/tmp/wh-cfg/state/node/ca.pem",
-        "/tmp/wh-cfg/state/control/../ca.pem",
+        "/tmp/vh-cfg/state/node/ca.pem",
+        "/tmp/vh-cfg/state/control/../ca.pem",
         "control/ca.pem",
     ] {
         let e = errs(&with_s3(&[("VH_S3_CA_FILE", bad)]), &[]);

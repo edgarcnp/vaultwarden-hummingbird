@@ -10,8 +10,8 @@ use vh_platform::fs;
 use crate::sidecar_io::{read_optional, write_if_changed};
 
 const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
-const INCOMPLETE_HEADER: &str = "wh-incomplete-v1";
-const REPAIR_HEADER: &str = "wh-repair-v1";
+const INCOMPLETE_HEADER: &str = "vh-incomplete-v1";
+const REPAIR_HEADER: &str = "vh-repair-v1";
 
 #[derive(Debug, Default)]
 pub struct SyncSidecars {

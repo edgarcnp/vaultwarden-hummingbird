@@ -71,7 +71,7 @@ fn manifest_round_trips_in_sorted_order_and_rejects_malformed() {
     assert_eq!(
         encoded,
         format!(
-            "wh-sync-v1\n{} 1 node/state\n{} 2 vault/attachments/b\n",
+            "vh-sync-v1\n{} 1 node/state\n{} 2 vault/attachments/b\n",
             h('a'),
             h('b')
         )
@@ -81,18 +81,18 @@ fn manifest_round_trips_in_sorted_order_and_rejects_malformed() {
         "".to_string(),
         "wrong\n".to_string(),
         format!(
-            "wh-sync-v1\n{} 1 node/state\n",
+            "vh-sync-v1\n{} 1 node/state\n",
             h('a').to_string().replace('a', "A")
         ),
-        format!("wh-sync-v1\n{} nope node/state\n", h('a')),
-        format!("wh-sync-v1\n{} 1 vault/db.sqlite3\n", h('a')),
+        format!("vh-sync-v1\n{} nope node/state\n", h('a')),
+        format!("vh-sync-v1\n{} 1 vault/db.sqlite3\n", h('a')),
         format!(
-            "wh-sync-v1\n{} 1 node/state\n{} 1 node/state\n",
+            "vh-sync-v1\n{} 1 node/state\n{} 1 node/state\n",
             h('a'),
             h('b')
         ),
-        format!("wh-sync-v1\n{} 1 node/state extra\n", h('a')),
-        format!("wh-sync-v1\n\n{} 1 node/state\n", h('a')),
+        format!("vh-sync-v1\n{} 1 node/state extra\n", h('a')),
+        format!("vh-sync-v1\n\n{} 1 node/state\n", h('a')),
     ] {
         assert!(
             SyncManifest::decode(&bad, 4096).is_err(),
@@ -119,16 +119,16 @@ fn tombstones_round_trip_and_require_deletable_allowlisted_paths() {
     let encoded = t.encode();
     assert_eq!(
         encoded,
-        format!("wh-tomb-v1\n100 {} 5 vault/attachments/a\n", h('a'))
+        format!("vh-tomb-v1\n100 {} 5 vault/attachments/a\n", h('a'))
     );
     assert_eq!(Tombstones::decode(&encoded, 4096).unwrap(), t);
     for bad in [
-        "wh-tomb-v2\n".to_string(),
-        format!("wh-tomb-v1\n100 {} 5 node/state\n", h('a')),
-        format!("wh-tomb-v1\n100 {} 5 vault/config.json\n", h('a')),
-        format!("wh-tomb-v1\nnope {} 5 vault/attachments/a\n", h('a')),
+        "vh-tomb-v2\n".to_string(),
+        format!("vh-tomb-v1\n100 {} 5 node/state\n", h('a')),
+        format!("vh-tomb-v1\n100 {} 5 vault/config.json\n", h('a')),
+        format!("vh-tomb-v1\nnope {} 5 vault/attachments/a\n", h('a')),
         format!(
-            "wh-tomb-v1\n100 {} 5 vault/attachments/a\n100 {} 5 vault/attachments/a\n",
+            "vh-tomb-v1\n100 {} 5 vault/attachments/a\n100 {} 5 vault/attachments/a\n",
             h('a'),
             h('b')
         ),
@@ -148,28 +148,28 @@ fn path_set_codec_round_trips_and_is_strict() {
     let mut set = PathSet::new();
     set.insert(rel("vault/attachments/a"));
     set.insert(rel("vault/config.json"));
-    let encoded = set.encode("wh-incomplete-v1");
+    let encoded = set.encode("vh-incomplete-v1");
     assert_eq!(
         encoded,
-        "wh-incomplete-v1\nvault/attachments/a\nvault/config.json\n"
+        "vh-incomplete-v1\nvault/attachments/a\nvault/config.json\n"
     );
     assert_eq!(
-        PathSet::decode(&encoded, "wh-incomplete-v1", 1024).unwrap(),
+        PathSet::decode(&encoded, "vh-incomplete-v1", 1024).unwrap(),
         set
     );
     for bad in [
         "wrong\nvault/config.json\n".to_string(),
-        "wh-incomplete-v1\n\nvault/config.json\n".to_string(),
-        "wh-incomplete-v1\n../escape\n".to_string(),
-        "wh-incomplete-v1\nvault/config.json\nvault/config.json\n".to_string(),
+        "vh-incomplete-v1\n\nvault/config.json\n".to_string(),
+        "vh-incomplete-v1\n../escape\n".to_string(),
+        "vh-incomplete-v1\nvault/config.json\nvault/config.json\n".to_string(),
     ] {
         assert!(
-            PathSet::decode(&bad, "wh-incomplete-v1", 1024).is_err(),
+            PathSet::decode(&bad, "vh-incomplete-v1", 1024).is_err(),
             "accepted {bad:?}"
         );
     }
     assert!(
-        PathSet::decode(&encoded, "wh-incomplete-v1", 5).is_err(),
+        PathSet::decode(&encoded, "vh-incomplete-v1", 5).is_err(),
         "must enforce byte cap"
     );
 }

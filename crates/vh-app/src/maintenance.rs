@@ -40,7 +40,7 @@ impl Reactor {
         let thread_wake = Arc::clone(&wake);
         let thread_settings = settings.clone();
         let join = std::thread::Builder::new()
-            .name("wh-reactor".into())
+            .name("vh-reactor".into())
             .spawn(move || {
                 reactor_loop(
                     &thread_settings,

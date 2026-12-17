@@ -56,7 +56,7 @@ where
 {
     let signals = StopSignals::block_current_thread()?;
     std::thread::Builder::new()
-        .name("wh-signals".into())
+        .name("vh-signals".into())
         .spawn(move || {
             loop {
                 if signals.wait_for_signal().is_err() {

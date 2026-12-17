@@ -7,8 +7,8 @@ use crate::paths::{RelativePath, is_allowed, is_deletable_relative};
 use crate::sidecar::CodecError;
 use crate::time::Timestamp;
 
-pub const SYNC_MANIFEST_HEADER: &str = "wh-sync-v1";
-pub const TOMBSTONE_HEADER: &str = "wh-tomb-v1";
+pub const SYNC_MANIFEST_HEADER: &str = "vh-sync-v1";
+pub const TOMBSTONE_HEADER: &str = "vh-tomb-v1";
 pub const MISSING_GRACE_SECS: u64 = 86_400;
 pub const OBJECT_GC_GRACE_SECS: u64 = 86_400;
 pub const TOMBSTONE_RETENTION_SECS: u64 = 30 * 86_400;
