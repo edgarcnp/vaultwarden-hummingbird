@@ -1,0 +1,8 @@
+.git
+target
+supervisor
+*.md
+compose.yaml
+.env
+.env.example
+CODEBASE-STUDY.md

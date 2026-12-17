@@ -14,11 +14,12 @@ on:
     paths: &image_paths
       - Containerfile
       - .containerignore
+      - .dockerignore
       - .github/workflows/image.yml
       - scripts/smoke-image.sh
-      # supervisor/ is copied into the image; a change there can break the
-      # image build even when the crate's own test suite passes.
-      - supervisor/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
   pull_request:
     paths: *image_paths
 
@@ -38,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The supervisor suite cannot see production-specific code paths:
+      # The Rust suite cannot see production-specific code paths:
       # vaultwarden's source build, the binary downloads, the runtime
       # assembly. Build the real image (single arch is enough for routine
       # checks; the full multi-arch build stays in publish).
@@ -49,13 +50,13 @@ jobs:
             --platform linux/amd64 \
             --build-arg GIT_SHA="$GITHUB_SHA" \
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --build-arg IMAGE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' supervisor/Cargo.toml)" \
+            --build-arg IMAGE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" \
             --tag pr-check:ci \
             .
 
       # The full fail-closed smoke suite: entrypoint execution in the
-      # runtime image, strict-dotenv refusals, and the Tailscale
-      # fail-closed chain. The same script contributors run locally.
+      # runtime image, fixed layout modes, strict env refusals, and the
+      # Tailscale fail-closed chain. The same script contributors run locally.
       - name: Smoke test the image
         run: scripts/smoke-image.sh pr-check:ci
 
@@ -75,7 +76,7 @@ jobs:
             --platform linux/arm64 \
             --build-arg GIT_SHA="$GITHUB_SHA" \
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --build-arg IMAGE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' supervisor/Cargo.toml)" \
+            --build-arg IMAGE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" \
             --tag pr-check:ci \
             .
 

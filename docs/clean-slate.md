@@ -6,8 +6,9 @@ implementation. It has new `VH_*` configuration, a fixed layout, and new
 bucket/local sidecar formats. Legacy keys, bucket layouts, and sidecars are
 not read. Plan a cutover to a fresh bucket prefix or bucket.
 
-The legacy `supervisor/` tree is excluded from the workspace and stays
-untouched until the new binary is wired into image packaging.
+The legacy `supervisor/` tree is excluded from the workspace and left
+untouched as a historical reference; packaging, CI, and docs build the root
+workspace.
 
 ## Fixed layout
 
@@ -68,8 +69,10 @@ multi-uid or TUN mode.
 
 Boot requires an identity source: a readable local identity file with a
 non-empty `_machinekey` when state mode is `file`, a
-`VH_TAILSCALE_AUTHKEY`, or S3 configuration. In `file` mode, an existing
-state path that is a symlink or not a regular file fails validation.
+`VH_TAILSCALE_AUTHKEY`, or S3 state sync in `file` mode. In `memory`
+mode S3 sync cannot carry identity across restarts, so an auth key is
+required. In `file` mode, an existing state path that is a symlink or not a
+regular file fails validation.
 
 ### S3 keys
 
@@ -126,7 +129,8 @@ baseline environment is limited to proxy variables, `SSL_CERT_FILE`,
 `SSL_CERT_DIR`, and `TZ`; Vaultwarden also gets its image defaults
 (`ORG_ATTACHMENT_LIMIT=0`, `ORG_CREATION_USERS=all`,
 `SIGNUPS_ALLOWED=true`, `TZ=UTC`, `ENABLE_DB_WAL=true`,
-`USER_ATTACHMENT_LIMIT=0`).
+`USER_ATTACHMENT_LIMIT=0`) only when a baseline or `VAULTWARDEN_*` value
+does not already set them. `VAULTWARDEN_*` overrides both.
 
 ## Bucket layout (prefix `P`)
 
@@ -175,15 +179,20 @@ vh-backup-v1
 ```
 
 Generations are strictly ascending positive integers; newest is the highest
-generation. Dump IDs are generated as `db-<unix>-<hash8>`. Dumps use
-SQLite `VACUUM INTO` from the live database into private staging, are
-hashed before upload, and empty databases are never backed up. A dump is
+generation. Dump IDs are generated as `db-<unix>-<hash8>` from the clock,
+process, sequence, and boot nonce so same-second restarts do not collide.
+Dumps use SQLite `VACUUM INTO` from the live database into private staging,
+with progress-handler interruption for cancellation/timeouts, are hashed
+before upload, and empty databases are never backed up. A dump is
 skipped only when the previous sidecar hash and the newest remote manifest
 hash match and the remote object's HEAD size still matches. Evicted dump
 objects are deleted only after the manifest write. Restore only runs into a
 database proven empty; candidates are tried newest first, expected size and
 SHA-256 are verified, and only a corrupt/invalid candidate falls through to
-an older one. A local restore failure refuses rather than trying older data.
+an older one. A local restore failure refuses rather than trying older data,
+and zero-byte or corrupt staged databases are `Invalid` while open/syscall
+failures are local. WAL/SHM/journal siblings are removed before publication
+and a sibling-removal failure aborts publication.
 
 ## Local sidecars
 
@@ -205,6 +214,8 @@ unused. An incomplete path is neither uploaded nor tombstoned, and a
 critical incomplete path makes pushes fail closed against non-deletable
 manifest entries. A repair entry forces re-upload on the next push. There is
 no local hash cache: every push hashes the allowlisted local files.
+Line codecs require LF with a trailing newline; the missing sidecar must be
+canonical JSON and only allowlisted paths are accepted in sidecars.
 
 The backup lineage guard refuses pushes when local lineage is unknown or
 older than the bucket's latest generation. Use `VH_BACKUP_ADOPT=true` for
@@ -282,18 +293,28 @@ once; run `vh-supervisor --healthcheck` and verify logs.
   Vaultwarden additionally sees only `/data` (read-write) and `/web-vault`
   (read-only); tailscaled sees only `/state/node` (read-write), and
   `tailscale up` additionally sees only its exact staged authkey file. Neither
-  child can see `/state/control` or the other's writable paths. `/proc` is
-  not allowed as a directory; children may read only their own `/proc/self`.
-- S3 object uploads are whole-request streaming (no multipart uploads), and
-  delete-many is sequential. Network calls are bounded by connect/body
-  timeouts; cancellation is checked around requests and while streaming, not
-  mid-syscall. The ring TLS provider has no post-quantum key exchange.
-- Crash leftovers in `/state/control/staging` are not swept automatically;
-  the operator can clear that directory while stopped.
-- SQLite restore verifies integrity, rechecks emptiness, and publishes with a
-  no-replace hard link; it does not use the legacy `/proc/self/fd` pinning.
-  Backups are taken from a read-only connection with `VACUUM INTO`.
+  child can see `/state/control` or the other's writable paths. Devices
+  are an exact allowlist of `/dev/{null,zero,random,urandom,tty}` rather
+  than the whole `/dev` tree. `/proc` is not allowed as a directory;
+  children may read only their own `/proc/self`.
+- The bucket/prefix has a single writer and is trusted storage. There is no
+  conditional-write/CAS fencing; two live supervisors sharing a bucket and
+  prefix can overwrite each other's manifests or delete live objects. S3
+  uploads are whole-request streaming (no multipart uploads) and delete-many
+  is sequential. Network calls are bounded by connect/body/per-call/global
+  timeouts derived from the operation deadline; cancellation is checked
+  around requests and while streaming, not mid-syscall. The ring TLS provider
+  has no post-quantum key exchange.
+- Boot sweeps stale files in `/state/control/staging` without following
+  symlinks; an unexpected directory there fails boot closed. The reactor stop
+  is bounded and logs/detaches if a task is stuck.
+- SQLite restore verifies integrity, rejects zero-byte/corrupt databases as
+  invalid, removes WAL/SHM/journal siblings before publication, and publishes
+  with a no-replace hard link; it does not use the legacy `/proc/self/fd`
+  pinning. Backups are taken from a read-only connection with `VACUUM INTO`
+  and a progress handler that interrupts cancelled/timed-out work.
 - Automated tests cover domain planning/codecs, platform adapters, engines,
   config, gate, fake-host supervisor boot, and CLI healthcheck/argument
-  behavior. A full container boot with real tailscaled/Vaultwarden is not
-  verified by tests in this environment.
+  behavior. A full container boot with real tailscaled/Vaultwarden, live S3,
+  and a real cross-mount container test are not verified by tests in this
+  environment.

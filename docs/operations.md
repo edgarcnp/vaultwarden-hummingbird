@@ -2,186 +2,119 @@
 
 ## Deploying
 
-The quick-start command in the [README](../README.md) runs the published image
-with two named volumes. The included `compose.yaml` has the same layout and
-builds the image locally:
+Use the repository `compose.yaml`, or adapt this run command. No capabilities
+are required; the image runs as uid 65532 and isolates children with Landlock.
 
 ```sh
 cp .env.example .env
-# edit TAILSCALE_AUTHKEY and VAULTWARDEN_DOMAIN
-podman compose up -d        # or docker compose up -d
-curl -i http://127.0.0.1:8080/alive
+# edit .env: set VH_TAILSCALE_AUTHKEY and VAULTWARDEN_DOMAIN
+chmod 0600 .env
+podman run -d --name vaultwarden \
+  --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:size=64m \
+  -v "$PWD/.env:/state/control/env:ro,z" \
+  -v vw-data:/data -v vw-state:/state \
+  ghcr.io/edgarcnp/vaultwarden-hummingbird:latest
 ```
 
-To use the published image with compose, replace the `build:` block in
-`compose.yaml` with:
-
-```yaml
-image: ghcr.io/edgarcnp/vaultwarden-hummingbird:latest
-```
-
-The compose file sets `stop_grace_period: 180s`, a health check, a read-only
-root filesystem with a `/tmp` tmpfs, and the four required capabilities.
+The host env file must be readable by container uid 65532 (mode `0600` owned
+by 65532, or `0640` with a matching group, or `0644`). It must be a regular
+file, never a symlink.
 
 ## Volumes and permissions
 
-In the default deployment, `/data` and `/state` persist and belong together:
-`/state` holds the node identity that `/data`'s vault belongs to. Losing one
-without the other can leave a vault that cannot authenticate to the tailnet.
-If the platform wipes them, use S3 state sync and database backups instead:
-the volumes become disposable, but the bucket must persist.
+Keep `/data` and `/state` together: `/state/node` holds the Tailscale
+identity that belongs to the vault in `/data`. They may be separate mounts or
+filesystems; restore stages beside the destination before publishing.
 
-Named volumes inherit the image's ownership and modes on first use. Bind mounts
-do not:
+The supervisor creates and enforces the fixed layout:
 
-- Rootful: the host directories must be owned by uid/gid `65532`.
-- Rootless Podman: use `podman unshare chown 65532:65532 <dir>` so the mapped
-  uid matches inside the container.
-- On an SELinux host, add `:Z` to the mount.
+| Path | Mode |
+| --- | --- |
+| `/data` | `0770` |
+| `/state` | `0710` |
+| `/state/node` | `0700` |
+| `/state/control` | `0700` |
+| `/state/control/sidecars`, `/state/control/staging` | `0700` |
 
-The supervisor refuses to boot rather than run with a state directory the vault
-could write into.
+Do not place symlinks inside synced trees (`/data/attachments`,
+`/data/sends`, `/state/node`); scans and restores refuse them.
 
-## Capabilities
+## Capabilities and runtimes
 
-| Capability | Needed by | Why |
-| --- | --- | --- |
-| `SETUID`, `SETGID` | supervisor | Start `tailscaled` and the `tailscale` CLI as `65531`, and the vault as `65533`. |
-| `KILL` | supervisor | Signal children after the uid change. |
-| `DAC_READ_SEARCH` | supervisor | Read tailscaled's `0600` identity and certificate files for state sync. |
-| `NET_ADMIN` | tailscaled, TUN mode only | Create and configure the TUN device. |
-| `NET_RAW` | tailscaled, some TUN setups | Raw socket access. |
+The image is single-uid by design and needs **no capabilities**. It is not a
+legacy capability or multi-uid image: `SUPERVISOR_SINGLE_UID`,
+`SUPERVISOR_ENV_FILE`, and `TAILSCALE_USERSPACE` no longer exist and are
+refused as unknown configuration. A runtime that cannot grant capabilities
+(such as most PaaS products) works as long as the kernel supports Landlock
+and the container can write `/data` and `/state`.
 
-Drop everything else. `no-new-privileges` keeps the restriction across exec.
-The vault and the `tailscale` CLI receive no capabilities.
-
-Userspace networking is the default and needs none of the network
-capabilities. TUN mode is slightly faster but needs `NET_ADMIN`, sometimes
-`NET_RAW`, and `/dev/net/tun`; rootless Podman cannot create a TUN in its user
-namespace.
-
-### Runtimes without capabilities
-
-Some platforms do not let you grant capabilities to a container (Render and
-most PaaS products). The normal mode cannot run there: it fails closed at
-`cannot join the tailscale group (Operation not permitted)`.
-
-Set `SUPERVISOR_SINGLE_UID=true` in the service's environment (not in the
-dotenv file; it is read before the file). The supervisor then runs `tailscaled`
-and the vault as its own uid/gid (`65532:65532`), skips the group join, and
-gives `/state` the shared group. Userspace networking is required; TUN mode is
-refused because `NET_ADMIN`/`NET_RAW` are unavailable.
-
-This removes the vault/state isolation: the vault can read `/state`, the
-Tailscale identity, the dotenv secrets, and the LocalAPI socket. Use it only
-when the platform itself is the security boundary, and prefer the normal mode
-on a runtime that can grant the four capabilities.
-
-On Render:
-
-- set `SUPERVISOR_SINGLE_UID=true` in the service's environment;
-- Render mounts secret files at `/etc/secrets`, which this supervisor refuses
-  as a dotenv location (the file must live under `/state`). Leave
-  `SUPERVISOR_ENV_FILE` unset and set the keys as environment variables. In
-  this mode the vault can also read PID 1's environment, so secret placement
-  adds no isolation;
-- set `VAULTWARDEN_PORT=10000` (Render's default `PORT`; the supervisor does
-  not read `PORT`) or the port Render assigned;
-- use a private service or a web service; on a web service set the health
-  check path to `/alive`;
-- a persistent disk must be writable by uid/gid `65532`; the supervisor cannot
-  chown a root-owned mount. A Render Blueprint declares one `disk`: attach it
-  to whichever of `/data` or `/state` you want local, and cover the other with
-  S3. If the mount is not writable, use the ephemeral filesystem with
-  [S3 state sync](state-sync.md) and [database backups](backup.md), and set
-  `SUPERVISOR_EPHEMERAL=true`;
-- set `maxShutdownDelaySeconds` to `180` so the final database dump and state
-  push can finish (Render's default is 30 seconds; the image budget is 180);
-- userspace Tailscale needs outbound UDP (or DERP over 443); the tailnet path
-  uses no inbound port. The gate's port exists only for the platform's health
-  check.
+If the kernel lacks Landlock, child spawn fails closed with an error and boot
+exits 1.
 
 ## Upgrading
 
-1. Pull the new image.
-2. Stop the old container and let it drain. A graceful stop takes a final
-   database dump and state push; allow up to 180 seconds.
-3. Start the new image with the same `/data` and `/state` volumes.
-4. Check `/alive` and the logs.
+1. Pull the new image tag.
+2. Stop the container cleanly (`podman stop --time 180`); the supervisor runs
+   final persistence within its shutdown budget.
+3. Recreate the container with the same volumes and env file.
+4. Verify `vh-supervisor --healthcheck` / `GET /alive` and inspect the first
+   boot log lines.
 
-All retained images (the three newest tags) use the current `/data` + `/state`
-layout. There is no on-boot layout migration; volumes created before v1.2 are
-not supported.
+The clean-slate supervisor is a **new bucket format**. The legacy
+`supervisor/` image and the clean-slate image do not share env keys, layout
+paths, manifests, sidecars, or dump names. Plan a one-way cutover to a fresh
+bucket/prefix as described in [clean-slate.md](clean-slate.md).
 
-Pin a version tag for production, or the `sha-<12>` commit tag for an exact
-build. The registry keeps the three newest releases plus `:latest`; older tags
-are pruned after each release.
+## Rolling back
 
-### Rolling back
-
-- A database backup manifest written as `v2` cannot be read by a `v1`-era
-  supervisor. Keep the image and manifest generation matched, or restore by
-  hand. See [backups](backup.md#rollback-compatibility).
+Keep a copy of the previous image digest and its old volumes/bucket until the
+new instance has produced and restored a verified state push and database
+backup. Rolling back after the new supervisor has written new-format buckets
+requires the old volumes, not only the old image.
 
 ## Health and shutdown
 
-The public port answers only `/alive`:
+- `GET http://127.0.0.1:8080/alive` returns `200` only when the loopback
+  Vaultwarden probe succeeds, `503` when it fails, and `403` for other
+  paths/methods. The image healthcheck runs `/entrypoint --healthcheck`.
+- SIGTERM/SIGINT/SIGHUP/SIGQUIT trigger child SIGTERM, a grace period,
+  escalation to SIGKILL, and final persistence bounded by `persist`
+  budgets. A repeated stop shortens the final budget.
+- Vaultwarden's exit code is propagated; a tailscaled exit tears down the
+  vault with exit 1.
 
-| Response | Meaning |
-| --- | --- |
-| `200` | The vault answered its own `/alive`. |
-| `503` | The gate is up but the vault is not answering. |
-| `403` | Any other path or method. |
-
-The image health check runs `/entrypoint --healthcheck`, which probes the same
-chain without a shell. Compose repeats it every 60 seconds with a 30-second
-start period.
-
-Persistence health is separate. The maintenance reactor writes
-`/state/.maintenance-status` (0600) with each task's consecutive failures and
-last successful run (Unix seconds), and escalates at the first failure, the
-third, and then every tenth. The container health check stays vault-only:
-persistence is optional, but the sidecar and log lines make a growing RPO
-visible instead of silent.
-
-On `SIGTERM`, the supervisor sends `SIGTERM` to the child process groups,
-escalates to `SIGKILL` after 10 seconds, then runs the final dump and state
-push within 120 seconds. A second stop signal shortens that budget to 15
-seconds. A stuck flush is abandoned 150 seconds after the drain starts, inside
-compose's 180-second grace, so the supervisor exits before the orchestrator's
-`SIGKILL`. That SIGKILL, if it still happens, skips the final cycle but leaves
-the previous backup intact.
+Set container stop grace to at least 180 s to allow the bounded shutdown.
 
 ## Troubleshooting
 
-| Symptom | Check |
-| --- | --- |
-| Container exits immediately | The auth key, `VAULTWARDEN_DOMAIN`, and the log line `refusing to run the vault without Tailscale`. With `TAILSCALE_SERVE=true`, a failed serve exits the same way; enable MagicDNS and HTTPS certificates, or set `TAILSCALE_SERVE=false`. |
-| `cannot join the tailscale group (Operation not permitted)` | The runtime did not grant `CAP_SETGID`. Add the four capabilities, or set `SUPERVISOR_SINGLE_UID=true` on a platform that cannot (see [runtimes without capabilities](#runtimes-without-capabilities)). |
-| `/alive` returns `503` | The vault is not answering, usually the database. Its error is in the container log. |
-| `db backup: ... skipped/failed` | That cycle did not run and nothing was lost; the next one retries. The message names S3 settings, free space on `/state`, or the lineage guard (`refusing to shadow it`). |
-| State sync cannot read the identity | `DAC_READ_SEARCH` is missing. tailscaled writes its files `0600`; add the capability and restart. |
-| Dotenv file refused | It must be a regular file under `/state`, outside `/state/tailscale` and `/state/tailscale-state`, and every `SUPERVISOR_*`/`TAILSCALE_*` key must be known. |
-| Bind mount refused | The host directory is not owned by `65532` (or the rootless mapping), or SELinux needs `:Z`. |
-| TUN mode fails | Rootless Podman cannot create a TUN. Use userspace mode, or a rootful runtime with `NET_ADMIN`, `NET_RAW`, and `/dev/net/tun`. |
-| Push refused | The bucket cannot be proven complete, a mass deletion tripped the guard, or a partial restore left it inconsistent. The log names the reason. |
-| `permission denied` under `/state` | A bind mount or restored file has the wrong owner. Use named volumes, or fix the ownership as above. |
-
-More detail: [configuration](configuration.md), [state sync](state-sync.md),
-[backups](backup.md).
+- **Boot exits 1 with `configuration could not be resolved`.** The message
+  names the key or line: unknown `VH_*` key, legacy `SUPERVISOR_*` key,
+  quoted value in the strict env file, missing identity source, or S3 keys
+  missing an endpoint/bucket/credentials.
+- **Boot exits 1 with a critical restore failure.** A remote manifest exists
+  in the configured bucket/prefix but critical files could not be restored.
+  Fix S3 connectivity/credentials or point at the correct bucket/prefix;
+  the supervisor deliberately refuses to start a fresh vault over existing
+  remote state.
+- **Boot exits 1 with `tailscale up failed`.** Check the auth key, control
+  server reachability, and `VH_TAILSCALE_HOSTNAME`.
+- **`tailscale serve status` verification fails.** Check that
+  `VH_VAULT_PORT` is free and `tailscale serve` can map HTTPS 443. For a
+  service-based setup set `VH_TAILSCALE_SERVICE=svc:<name>`.
+- **Backups refused.** The log names the lineage guard. Set
+  `VH_BACKUP_ADOPT=true` for one boot only when intentionally adopting the
+  bucket's newest generation, then remove it. Check bucket/prefix identity.
+- **S3 listing/config errors.** Verify the bucket exists, credentials allow
+  GET/PUT/HEAD/DELETE/ListObjectsV2, `VH_S3_PATH_STYLE` matches the provider,
+  and the endpoint is an origin without path/query.
 
 ## Ephemeral hosts
 
-On a platform with temporary storage, use
-`TAILSCALE_STATE_FILE=mem:` and an `ephemeral=true` auth key, and configure S3
-for the data you want to keep. Ephemeral operation is supported; persistent
-volumes are not required when state sync and database backups cover the data.
-Set `SUPERVISOR_EPHEMERAL=true` (or use `mem:`)
-so an explicitly configured but unusable S3 or backup setting refuses the boot
-instead of silently losing persistence.
-
-A tmpfs `/data` and `VAULTWARDEN_I_REALLY_WANT_VOLATILE_STORAGE` are detected
-as temporary storage too. Without a real volume or state sync, treat `/data` as
-gone on every redeploy.
-
-Run one container per bucket or prefix.
+Ephemeral or redeployed hosts need S3 state sync to restore the Tailscale
+identity and vault files, plus `VH_BACKUP_ENABLED=true` for database dumps.
+Set `VH_BACKUP_RESTORE=true` to restore an empty database at boot. Use a
+unique bucket/prefix per live instance; there is no multi-writer fencing.

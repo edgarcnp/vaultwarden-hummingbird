@@ -1,168 +1,102 @@
 # Architecture
 
-One container runs three processes: the supervisor as PID 1, `tailscaled`
-(plus short-lived `tailscale` CLI commands), and Vaultwarden. Tailscale is the
-only ingress; the vault never listens on a public interface.
-
-```mermaid
-flowchart LR
-    Device[Bitwarden app] -->|tailnet HTTPS| TS[tailscaled]
-    TS -->|tailscale serve| VW[Vaultwarden<br/>127.0.0.1:8081]
-    Probe[Health probe] -->|:8080 /alive| Gate[Supervisor gate]
-    Gate -->|loopback probe| VW
-    Supervisor[Supervisor PID 1] --> TS
-    Supervisor --> VW
-    Supervisor -->|S3| Bucket[(Bucket)]
-    VW --> Data[(/data)]
-    TS --> State[(/state/tailscale)]
-    Supervisor --> State
-    Supervisor --> Sidecars[(/state sidecars)]
-```
+The image is one container per Vaultwarden instance. PID 1 is
+`vh-supervisor` (`/entrypoint`), a synchronous Rust program in the root
+workspace under `crates/`. It boots three long-lived roles: its own health
+gate, Tailscale (userspace networking), and Vaultwarden on loopback.
 
 ## Processes and identities
 
-| Process | UID:GID | Groups | Capabilities | Writable paths |
-| --- | --- | --- | --- | --- |
-| supervisor (PID 1) | `65532:65532` | `tailscale` (`65531`) | `SETUID`, `SETGID`, `KILL`, `DAC_READ_SEARCH` | `/state`, `/tmp`; reads `/data` |
-| `tailscaled` | `65531:65531` | `tailscale` (`65531`) | none in userspace mode; `NET_ADMIN` and sometimes `NET_RAW` in TUN mode | `/state/tailscale` |
-| `tailscale` CLI | `65531:65531` | `tailscale` (`65531`) | none | `/state/tailscale` |
-| Vaultwarden | `65533:65532` | none | none | `/data` |
+| Process | Role | Writable paths (Landlock) |
+| --- | --- | --- |
+| `vh-supervisor` | PID 1, config, gate, restore/push/backup, child supervision | `/state`, `/data` |
+| `tailscaled` | Tailnet node, userspace networking (`--tun=userspace-networking`) | `/state/node` |
+| `tailscale` (short-lived) | `up`, `serve`, `serve status` | `/state/node`; `up` also reads its exact staged auth-key file |
+| `vaultwarden` | Password vault | `/data` |
 
-The supervisor keeps four capabilities:
+Everything in the container runs as uid/gid **65532** with **no
+capabilities**. Same-uid file modes cannot isolate processes, so the
+supervisor applies a Landlock filesystem allowlist to every child in
+`pre_exec` and fails closed if Landlock is unavailable. Each child also gets:
 
-- `SETUID` and `SETGID` start each child under its own identity;
-- `KILL` stops children that changed uid;
-- `DAC_READ_SEARCH` reads tailscaled's `0600` identity and certificate files
-  for state sync.
+- read-only access to `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, its
+  own program binary, `/proc/self`, and the device nodes it needs (`/dev/null`,
+  `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty` where present);
+- read-write access to its own volume subtree above;
+- Vaultwarden additionally reads `/web-vault` if present.
 
-Every child is spawned with `no_new_privs` set. Capabilities are cleared, except
-the TUN network pair for tailscaled. The vault's uid is not in the `tailscale`
-group, so it cannot traverse `/state`, reach the LocalAPI socket, or read the
-dotenv file.
-
-The CLI runs as the daemon's uid in the default mode. Tailscale's LocalAPI
-grants write access to the daemon's own uid, so `up` and `serve` need neither
-root nor a configured operator; the same choice keeps the CLI out of the
-supervisor's dotenv and PID 1's environment. In that mode the staged authkey
-is `0640` with the `tailscale` group while the CLI runs, and is unlinked when
-the run ends.
-
-### Single-uid mode
-
-`SUPERVISOR_SINGLE_UID=true` (process environment only) is the fallback for
-runtimes that cannot grant the four capabilities. The supervisor runs every
-child as `65532:65532`, skips the tailscale group join, and gives `/state` the
-shared group. It cannot call `setgroups`, so it adds no groups; the image's
-user has none, but groups injected by the runtime stay. The isolation described
-above does not apply: the vault can read `/state`, the dotenv file, the
-Tailscale identity, and the LocalAPI socket. The CLI also shares the daemon's
-uid, so LocalAPI writes still work without a separate operator. TUN mode is
-refused; userspace networking is required. Treat the platform itself as the
-security boundary. See
-[runtimes without capabilities](operations.md#runtimes-without-capabilities).
+Neither child can traverse `/state/control` or the supervisor/other child's
+writable paths. The legacy multi-uid, capability, and TUN modes were removed;
+there is no `single-uid` or `userspace` configuration knob.
 
 ## Volumes and modes
 
-| Path | Mode | Owner | Contents |
-| --- | --- | --- | --- |
-| `/data` | `0770` | `65532:65532` | SQLite database, signing keys, `config.json`, attachments, Sends |
-| `/state` | `2710` | `65532:65531` | Supervisor sidecars, backup staging, dotenv file |
-| `/state/tailscale` | `2770` | `65532:65531` | tailscaled identity, certificate cache, LocalAPI socket |
-| `/state/tailscale-state` | symlink | — | Points at `/state/tailscale`; used only for `tailscaled --state` |
+| Path | Mode | Contents |
+| --- | --- | --- |
+| `/data` | `0770` | Vaultwarden data: `db.sqlite3`, `config.json`, `rsa_key*.pem`, `attachments/**`, `sends/**` |
+| `/state` | `0710` | Supervisor state root |
+| `/state/node` | `0700` | Tailscale identity, socket, and `certs/**` |
+| `/state/control` | `0700` | Supervisor-only env file, sidecars, staging |
+| `/state/control/env` | operator file | Fixed strict env file (regular file, never a symlink) |
+| `/state/control/sidecars` | `0700` | Identity-scoped sidecars |
+| `/state/control/staging` | `0700` | Dump/restore staging files |
 
-`/state` is group-traversable but not listable. The vault runs as a different
-uid and is not in the group, so it cannot enter. The daemon uid (tailscaled and
-its short-lived CLI) can write only its own subtree.
-
-In single-uid mode the group is `65532` and the vault shares the uid, so it can
-enter `/state`; the modes stay `2710`/`2770`, but they no longer separate the
-processes.
-
-The differently named `tailscale-state` link exists because Tailscale changes a
-state directory named exactly `tailscale` to `0700`. The daemon uid cannot do
-that on the supervisor-owned tree and would silently fall back to an in-memory
-identity. The link gives Tailscale a directory name it will leave alone.
-
-`/tmp` is a shared tmpfs in the compose layout; the table lists persistent
-paths.
+Both `/data` and `/state` are declared volumes. Restores stage data on the
+destination filesystem before publishing, so `/data` and `/state` may live on
+different filesystems.
 
 ## Network path
 
-- The gate binds the configured public port (`VAULTWARDEN_PORT`, default
-  `8080`) on the container interface. It answers only `/alive`: `200` when the
-  vault answers, `503` when it does not, `403` for every other path. Handler
-  threads are capped and verdicts are cached; denied requests are not logged.
-- Vaultwarden binds `127.0.0.1` on the next port (`8081` by default). It is not
-  reachable from the container network or the host.
-- `tailscale serve` terminates tailnet HTTPS and proxies to the vault. With
-  MagicDNS and HTTPS certificates enabled, the address is
-  `https://<hostname>.<tailnet>.ts.net`.
-- Userspace networking is the default and needs no extra privileges. TUN mode
-  is slightly faster but needs `NET_ADMIN`, sometimes `NET_RAW`, and
-  `/dev/net/tun`. Rootless Podman cannot create a TUN in its user namespace.
+The gate binds `VH_GATE_PORT` (default 8080) and answers only `GET /alive`:
+`200` when the loopback Vaultwarden probe succeeds, `503` when it fails, and
+`403` for other methods or paths, with no response body. Vaultwarden binds
+`127.0.0.1:<VH_VAULT_PORT>` (default gate port + 1). Tailscale is the only
+ingress; `tailscale serve` publishes the gate over tailnet HTTPS by default.
 
 ## Boot sequence
 
-Before the phase table, the supervisor installs signal handlers, joins the
-`tailscale` group (skipped in single-uid mode), and prepares the state volume
-and its `tailscale-state` link. Config resolution follows, then these phases:
+1. Load config from `/state/control/env` plus the process environment
+   (`VH_*` / `VAULTWARDEN_*` only), validate schema and runtime resources
+   (identity source, CA bundle).
+2. Prepare the fixed layout and sweep stale staging files.
+3. Bind the gate listener and start the gate thread.
+4. Run optional boot persistence: backup adopt on a non-empty DB; restore the
+   newest usable dump into an empty DB.
+5. Restore critical sync state from S3 when configured. A remote manifest
+   with missing/failed critical files aborts boot; an absent manifest is a
+   fresh node. Vaultwarden is never started over a failed critical restore.
+6. Spawn `tailscaled`, wait for its socket (aborting if it exits), stage the
+   auth key to a temporary file, run `tailscale up` under a deadline.
+7. Push state after `tailscale up` succeeds. Configure and verify
+   `tailscale serve` when enabled.
+8. Spawn Vaultwarden under its Landlock allowlist.
 
-| Phase | Purpose | On stop | On failure |
-| --- | --- | --- | --- |
-| `AdoptLineage` | With `SUPERVISOR_DB_BACKUP_ADOPT`, let a non-empty DB adopt the bucket's newest backup generation | skip | logged only |
-| `RestoreDb` | Restore the newest usable dump into an empty DB | exit `0` | exit `1`; never start on partial state |
-| `RestoreState` | Pull missing boot-critical files from S3 (identity, `rsa_key*`, `config.json`, certs) | log and continue | log and continue; an incomplete record blocks replacing those bucket entries |
-| `Tailscaled` | Start the daemon | exit `0` | exit `1` |
-| `DaemonWait` | Wait for the LocalAPI socket | exit `0` | exit `1` |
-| `TailscaleUp` | Join the tailnet and push the identity | exit `0` | exit `1` |
-| `Serve` | Publish the vault over tailnet HTTPS | exit `0` | exit `1` |
-| Vault | Run the vault watch loop for the container's lifetime | owns shutdown | exits with the vault's code |
-
-No Tailscale, no vault. A boot-phase failure tears down what exists and exits
-without a final state push: nothing durable has changed yet. Attachments and
-Sends are restored by a one-shot maintenance task ten seconds after the vault
-starts, so user content never delays the boot.
+The background reactor runs one bulk restore, then periodic state pushes and
+database backups. Sync/push/backup failures are logged with typed outcomes and
+do not terminate a healthy vault.
 
 ## Shutdown
 
-The watch loop owns teardown. A stop signal (`SIGTERM`, `SIGINT`, `SIGHUP`, or
-`SIGQUIT`) is observed by the main thread, which sends `SIGTERM` to each child
-process group and escalates to `SIGKILL` after 10 seconds. Reaping is bounded,
-so an unresponsive child cannot hold the container open forever.
-
-After the children exit, the maintenance thread runs the final persists in
-order: database dump, then state push. The budget is 120 seconds, shortened to
-15 seconds when a second stop signal arrives. Compose allows 180 seconds
-(`stop_grace_period`), which covers the normal path. A `SIGKILL` from the
-orchestrator skips the final cycle; the next start recovers from the bucket.
+Stop signals (SIGTERM/SIGINT/SIGHUP/SIGQUIT) are read through signalfd by the
+supervisor. On stop, the supervisor cancels background work, sends SIGTERM to
+children without waiting on a blocked network call, waits the term grace
+period (10 s default), escalates to SIGKILL (5 s grace), then runs final
+persistence (database dump if enabled, then state push) within a bounded
+budget (120 s normal, 15 s after a repeated stop). Vaultwarden's exit code is
+propagated; a tailscaled exit tears down the vault with exit 1.
 
 ## Security model
 
-The container assumes the vault process may be compromised and limits what it
-can reach:
-
-- The vault cannot traverse `/state`, read the dotenv file, reach the LocalAPI
-  socket, or signal another process.
-- tailscaled can write its own state subtree and reach the tailnet, but cannot
-  read `/data`, the dotenv file, the backup staging area, or the sync sidecars.
-- The supervisor holds the capabilities; no child inherits them.
-- The public port exposes one read-only health answer and nothing else.
-
-The S3 bucket is outside the container boundary and is part of the security
-model. It holds the node identity, the vault signing key, and user files.
-Anyone who can write to it can plant a file that looks like a backup. Use a
-dedicated key scoped to the bucket or prefix, keep versioning or object lock
-where available, and run one container per bucket.
-
-`.env` permissions are checked and warned about, not enforced: a
-world-readable file is visible to the tailscaled group through `/state`
-traversal. `0600` owner `65532` is the strict choice.
-
-Fail-closed rules:
-
-- a missing auth key, identity, or usable S3 restore refuses the vault;
-- a mid-run tailscaled death tears the vault down;
-- an uncertain restore refuses the boot instead of guessing;
-- a state push that cannot prove the bucket complete is refused;
-- an unknown supervisor key or an unusable path refuses the boot;
-- a gate that cannot bind exits the container.
+- No shell, package manager, or legacy probe binary in the runtime image;
+  root is not used at runtime and the container needs no capabilities.
+- The env file fixes its path and requires a regular file; unknown keys,
+  control characters, duplicate keys, quoting/expansion forms, reserved
+  Vaultwarden keys, and legacy namespaces are refused.
+- S3 uses HTTPS-only origins by default (plain HTTP only for loopback or
+  `VH_S3_ALLOW_HTTP=true`), verifies TLS, never follows redirects, and never
+  disables certificate verification. A custom CA bundle replaces the built-in
+  roots.
+- Restore traversal is descriptor-anchored and refuses symlinks anywhere in
+  a destination path; published files are never overwritten.
+- Secrets (S3 keys, Tailscale auth key, Vaultwarden passthrough values) are
+  redacted from Debug output and never logged.
