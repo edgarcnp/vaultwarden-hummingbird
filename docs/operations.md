@@ -8,7 +8,10 @@ are required; the image runs as uid 65532 and isolates children with Landlock.
 ```sh
 cp .env.example .env
 # edit .env: set VH_TAILSCALE_AUTHKEY and VAULTWARDEN_DOMAIN
-chmod 0644 .env   # or chown 65532:65532 .env && chmod 0600 .env
+# Rootful Podman/Docker: make the file readable only by container uid 65532:
+chown 65532:65532 .env && chmod 0600 .env
+# Rootless Podman instead:
+# podman unshare chown 65532:65532 .env && podman unshare chmod 0600 .env
 podman run -d --name vaultwarden \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
@@ -21,10 +24,10 @@ podman run -d --name vaultwarden \
   ghcr.io/edgarcnp/vaultwarden-hummingbird:latest
 ```
 
-The host env file must be readable by container uid 65532 (mode `0600` owned
-by 65532, or `0640` with a matching group, or `0644`). It must be a regular
-file, never a symlink. Other-user permission bits (such as host-owned `0644`)
-log a warning but are accepted.
+Prefer mode `0600` owned by container uid 65532 or `0640` with a matching
+group. A host-owned `0644` file is accepted for bind mounts where ownership
+cannot be changed, but logs a warning because it exposes secrets to other
+local users. It must be a regular file, never a symlink.
 
 ## Volumes and permissions
 
@@ -51,17 +54,19 @@ The image is single-uid by design and needs **no capabilities**. It is not a
 legacy capability or multi-uid image: `SUPERVISOR_SINGLE_UID`,
 `SUPERVISOR_ENV_FILE`, and `TAILSCALE_USERSPACE` are not read (the env file
 refuses them; process environment ignores them). A runtime that cannot grant
-capabilities (such as most PaaS products) works as long as the kernel supports Landlock
-and the container can write `/data` and `/state`.
+capabilities (such as most PaaS products) works as long as the kernel
+exposes Landlock ABI 9 or newer and the container can write `/data` and
+`/state`.
 
-If the kernel lacks Landlock, child spawn fails closed with an error and boot
-exits 1.
+If Landlock is unavailable or older than ABI 9, child spawn fails closed with
+an error and boot exits 1.
 
 ## Upgrading
 
 1. Pull the new image tag.
 2. Stop the container cleanly (`podman stop --time 180`); the supervisor runs
-   final persistence within its shutdown budget.
+   final persistence within its shutdown budget when the reactor stopped
+   cleanly.
 3. Recreate the container with the same volumes and env file.
 4. Verify `podman exec vaultwarden /entrypoint --healthcheck` / `GET /alive`
    and inspect the first boot log lines.
@@ -85,7 +90,9 @@ requires the old volumes, not only the old image.
   paths/methods. The image healthcheck runs `/entrypoint --healthcheck`.
 - SIGTERM/SIGINT/SIGHUP/SIGQUIT trigger child SIGTERM, a grace period,
   escalation to SIGKILL, and final persistence bounded by `persist`
-  budgets. A repeated stop shortens the final budget.
+  budgets when the background reactor stops within its 2 s stop window. If a
+  background task is still running, final persistence is skipped and logged
+  to avoid concurrent writes. A repeated stop shortens the final budget.
 - Vaultwarden's exit code is propagated; a tailscaled exit tears down the
   vault with exit 1.
 

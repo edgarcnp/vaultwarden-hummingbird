@@ -83,7 +83,10 @@ TLS verification is never disabled. The client uses rustls with the
 (X25519MLKEM768). Redirects are not followed. An S3 account needs GET, PUT,
 HEAD, DELETE, ListObjectsV2, and AbortMultipartUpload permission on the
 bucket/prefix; the endpoint must return ETags and support conditional PUT
-for manifest updates, and the supervisor does not create the bucket.
+for manifest updates, and the supervisor does not create the bucket. Configure
+a bucket lifecycle rule to abort incomplete multipart uploads: initiation is
+not blindly retried, but an ambiguous create response can leave an in-progress
+upload that lifecycle cleanup must remove.
 
 ## Database backups
 

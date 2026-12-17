@@ -230,7 +230,8 @@ contains new-format backups.
 - The background reactor performs an immediate bulk sync restore (retrying
   failed or incomplete downloads), then periodic sync pushes and backups at
   their configured intervals. Final shutdown runs a backup tick and a state
-  push within the persist budget when the reactor stopped cleanly.
+  push within the persist budget when the reactor stopped within its 2 s
+  stop window; otherwise final persistence is skipped and logged.
 - Sync restore is fill-only: existing local paths are skipped. Downloads are
   verified into staging and hard-linked into place; failures are recorded in
   the incomplete sidecar.
@@ -243,8 +244,9 @@ contains new-format backups.
 - SIGTERM, SIGINT, SIGHUP, and SIGQUIT are blocked in the supervisor thread
   mask and read through signalfd before worker threads start; children unblock
   their mask in pre_exec. A stop request terminates children with SIGTERM,
-  escalates to SIGKILL after the grace period, and runs final persistence. A
-  repeated stop shortens the final persist budget. Vaultwarden's exit code is
+  escalates to SIGKILL after the grace period, and runs final persistence
+  when the background reactor stopped cleanly. A repeated stop shortens the
+  final persist budget. Vaultwarden's exit code is
   propagated (signaled/timed-out/failed becomes 1); tailscaled exit tears
   down the vault with exit 1.
 
@@ -287,8 +289,10 @@ once; run `/entrypoint --healthcheck` (for example
   as the container uid (65532 in the image) with `/data` `0770`, `/state`
   `0710`, and `/state/node` and `/state/control` `0700`. Same-uid file
   permissions do not isolate processes, so each child gets an explicit
-  filesystem allowlist enforced by Landlock in `pre_exec`; spawn fails closed
-  when Landlock is unavailable. Both children get the shared runtime paths
+  filesystem allowlist and signal/abstract-UNIX-socket scopes enforced by
+  Landlock in `pre_exec`, with pathname UNIX sockets mediated by ABI 9 or
+  newer; spawn fails closed when Landlock is unavailable or older than ABI 9.
+  Both children get the shared runtime paths
   read-only plus `/dev` read-write and their exact program file.
   Vaultwarden additionally sees only `/data` (read-write) and `/web-vault`
   (read-only); tailscaled sees only `/state/node` (read-write), and
@@ -303,8 +307,9 @@ once; run `/entrypoint --healthcheck` (for example
   concurrent change before sidecars or garbage collection are updated.
   There is no lease or multi-writer merge: two live supervisors sharing a
   bucket and prefix still race on immutable object uploads and deletes. S3
-  uploads above 8 MiB use multipart uploads with per-part transient retries
-  and best-effort abort cleanup; smaller uploads remain a single streaming
+  uploads above 8 MiB use multipart uploads with single-attempt initiation,
+  per-part transient retries, and best-effort abort cleanup; smaller uploads
+  remain a single streaming
   PUT, and delete-many is sequential. Network calls are bounded by
   connect/body/per-call/global timeouts derived from the operation deadline;
   cancellation is checked around requests and while streaming, not

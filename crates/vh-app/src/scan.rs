@@ -11,12 +11,17 @@ use vh_domain::sync::LocalFile;
 use vh_platform::fs::{self, EntryKind};
 use vh_platform::hash::sha256_open_file;
 
+use crate::sync_engine::META_MAX_BYTES;
+
 /// Hard cap for one sync object.
 pub const MAX_OBJECT_BYTES: usize = 1024 * 1024 * 1024;
-/// Bound on entries materialized by one scan. The manifest read/write cap is
-/// 4 MiB (~40k paths); refusing a larger local tree keeps hostile or broken
-/// trees from exhausting PID 1.
+/// Bound on entries materialized by one scan. The encoded manifest budget is
+/// enforced separately so a large or long-path tree cannot pass the scan and
+/// then permanently fail metadata publication; the entry cap also keeps
+/// hostile or broken trees from exhausting PID 1.
 const MAX_SCAN_ENTRIES: usize = 50_000;
+/// Header and margin reserved when bounding the encoded sync manifest.
+const MANIFEST_HEADER_RESERVE: usize = 64;
 
 #[derive(Debug)]
 pub enum ScanError {
@@ -42,10 +47,11 @@ fn invalid(msg: impl Into<String>) -> ScanError {
 #[derive(Default)]
 struct ScanBudget {
     entries: usize,
+    manifest_bytes: usize,
 }
 
 impl ScanBudget {
-    fn record(&mut self) -> Result<(), ScanError> {
+    fn record_entry(&mut self) -> Result<(), ScanError> {
         let next = self
             .entries
             .checked_add(1)
@@ -56,6 +62,31 @@ impl ScanBudget {
             )));
         }
         self.entries = next;
+        Ok(())
+    }
+
+    fn reserve_manifest(&mut self, rel: &RelativePath, size: u64) -> Result<(), ScanError> {
+        // Matches SyncManifest::encode: <64-hex hash> <size> <path>\n.
+        let line_bytes = 64usize
+            .checked_add(1)
+            .and_then(|n| n.checked_add(size.to_string().len()))
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(rel.as_str().len()))
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| invalid("scan metadata byte count overflow"))?;
+        let next = self
+            .manifest_bytes
+            .checked_add(line_bytes)
+            .ok_or_else(|| invalid("scan metadata byte count overflow"))?;
+        if next
+            .checked_add(MANIFEST_HEADER_RESERVE)
+            .is_none_or(|total| total > META_MAX_BYTES)
+        {
+            return Err(invalid(format!(
+                "durable state manifest exceeds the {META_MAX_BYTES}-byte sync metadata limit; remove files or shorten paths"
+            )));
+        }
+        self.manifest_bytes = next;
         Ok(())
     }
 }
@@ -152,8 +183,8 @@ fn scan_single_at(
 ) -> Result<(), ScanError> {
     ctx.check().map_err(|_| ScanError::Aborted)?;
     let rel = RelativePath::parse(logical).map_err(|e| invalid(e.to_string()))?;
-    budget.record()?;
-    read_file_at(parent, name, &rel, out, ctx)
+    budget.record_entry()?;
+    read_file_at(parent, name, &rel, out, budget, ctx)
 }
 
 fn read_file_at(
@@ -161,6 +192,7 @@ fn read_file_at(
     name: &str,
     rel: &RelativePath,
     out: &mut BTreeMap<RelativePath, LocalFile>,
+    budget: &mut ScanBudget,
     ctx: &Ctx,
 ) -> Result<(), ScanError> {
     let file = match fs::open_file_at(parent, name) {
@@ -177,7 +209,7 @@ fn read_file_at(
     if !before.is_file() {
         return Err(invalid(format!("{rel}: not a regular file")));
     }
-    add_open_file(rel, &file, &before, out, ctx)
+    add_open_file(rel, &file, &before, out, budget, ctx)
 }
 
 fn add_open_file(
@@ -185,6 +217,7 @@ fn add_open_file(
     file: &std::fs::File,
     before: &std::fs::Metadata,
     out: &mut BTreeMap<RelativePath, LocalFile>,
+    budget: &mut ScanBudget,
     ctx: &Ctx,
 ) -> Result<(), ScanError> {
     let size = before.len();
@@ -208,6 +241,7 @@ fn add_open_file(
     if !unchanged || !after.is_file() {
         return Err(invalid(format!("{rel}: file changed during scan")));
     }
+    budget.reserve_manifest(rel, size)?;
     out.insert(rel.clone(), LocalFile { hash, size });
     Ok(())
 }
@@ -239,7 +273,7 @@ fn scan_tree_at(
         let logical = format!("{prefix}/{name}");
         let rel = RelativePath::parse(&logical)
             .map_err(|e| invalid(format!("{prefix}: invalid entry path: {e}")))?;
-        budget.record()?;
+        budget.record_entry()?;
         let stat = fs::stat_at(dir.as_raw_fd(), name)
             .map_err(|e| invalid(format!("{rel}: cannot inspect: {e}")))?;
         let Some(stat) = stat else {
@@ -255,7 +289,7 @@ fn scan_tree_at(
                 scan_tree_at(&child, rel.as_str(), out, budget, ctx)?;
             }
             EntryKind::File => {
-                read_file_at(dir.as_raw_fd(), name, &rel, out, ctx)?;
+                read_file_at(dir.as_raw_fd(), name, &rel, out, budget, ctx)?;
             }
             EntryKind::Other => {
                 return Err(invalid(format!("{rel}: unsupported file type")));
@@ -273,11 +307,28 @@ mod tests {
     fn scan_budget_rejects_entries_over_the_limit() {
         let mut budget = ScanBudget::default();
         for _ in 0..MAX_SCAN_ENTRIES {
-            budget.record().expect("within cap");
+            budget.record_entry().expect("within cap");
         }
         assert!(
-            matches!(budget.record(), Err(ScanError::Invalid(_))),
+            matches!(budget.record_entry(), Err(ScanError::Invalid(_))),
             "entry over cap must be refused"
         );
+    }
+
+    #[test]
+    fn scan_budget_rejects_manifest_over_metadata_cap_before_sync() {
+        let rel = RelativePath::parse(&format!("vault/attachments/{}", "a".repeat(900))).unwrap();
+        let mut budget = ScanBudget::default();
+        loop {
+            match budget.reserve_manifest(&rel, 1) {
+                Ok(()) => continue,
+                Err(ScanError::Invalid(msg)) => {
+                    assert!(msg.contains("sync metadata limit"), "{msg}");
+                    assert!(msg.contains("remove files or shorten paths"), "{msg}");
+                    break;
+                }
+                Err(ScanError::Aborted) => panic!("unexpected abort"),
+            }
+        }
     }
 }

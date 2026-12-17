@@ -1,8 +1,9 @@
-//! Landlock filesystem allowlists for spawned children.
+//! Landlock filesystem allowlists and IPC scopes for spawned children.
 //!
 //! The ruleset is built in the parent before fork so errors fail the spawn
 //! closed. The child only adds its own `/proc/self` rule and restricts itself
-//! in `pre_exec`, using raw syscalls without allocation.
+//! in `pre_exec`, using raw syscalls without allocation. ABI 9 or newer is
+//! required so pathname UNIX sockets are mediated alongside IPC scopes.
 
 use std::ffi::CString;
 use std::io;
@@ -27,10 +28,35 @@ const ACCESS_IOCTL_DEV: u64 = 1 << 15;
 const ACCESS_RESOLVE_UNIX: u64 = 1 << 16;
 
 const BASE_ACCESS_FS: u64 = (1 << 13) - 1;
+const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+const SCOPE_SIGNAL: u64 = 1 << 1;
+const MIN_LANDLOCK_ABI: i64 = 9;
 
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+fn abi_supported(abi: i64) -> bool {
+    abi >= MIN_LANDLOCK_ABI
+}
+
+#[derive(Clone, Copy)]
+struct Scopes {
+    bits: u64,
+}
+
+impl Scopes {
+    fn for_abi(abi: i64) -> Self {
+        let bits = if abi >= 6 {
+            SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+        } else {
+            0
+        };
+        Self { bits }
+    }
 }
 
 // The kernel ABI declares this struct packed.
@@ -122,9 +148,16 @@ fn abi_version() -> Result<i64, String> {
 
 pub(crate) fn prepare(allow: &[PathAllow]) -> Result<Ruleset, String> {
     let abi = abi_version()?;
+    if !abi_supported(abi) {
+        return Err(format!(
+            "Landlock ABI {abi} is too old; ABI {MIN_LANDLOCK_ABI} or newer is required for UNIX socket isolation"
+        ));
+    }
     let masks = Masks::for_abi(abi);
     let attr = RulesetAttr {
         handled_access_fs: masks.handled,
+        handled_access_net: 0,
+        scoped: Scopes::for_abi(abi).bits,
     };
     let raw_fd = unsafe {
         libc::syscall(
@@ -277,5 +310,28 @@ mod tests {
         assert_ne!(masks.file_write & ACCESS_IOCTL_DEV, 0);
         assert_eq!(masks.dir_read & ACCESS_IOCTL_DEV, 0);
         assert_eq!(masks.file_read & ACCESS_IOCTL_DEV, 0);
+    }
+
+    #[test]
+    fn unix_socket_mediation_requires_abi_nine() {
+        assert!(!abi_supported(8));
+        assert!(abi_supported(9));
+        assert_eq!(Masks::for_abi(8).handled & ACCESS_RESOLVE_UNIX, 0);
+        let masks = Masks::for_abi(9);
+        assert_ne!(masks.handled & ACCESS_RESOLVE_UNIX, 0);
+        assert_ne!(masks.dir_read & ACCESS_RESOLVE_UNIX, 0);
+    }
+
+    #[test]
+    fn scopes_cover_signal_and_abstract_sockets_from_abi_six() {
+        assert_eq!(Scopes::for_abi(5).bits, 0);
+        assert_eq!(
+            Scopes::for_abi(6).bits,
+            SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+        );
+        assert_eq!(
+            Scopes::for_abi(9).bits,
+            SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+        );
     }
 }

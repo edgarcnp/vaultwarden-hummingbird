@@ -18,14 +18,16 @@ without root, a shell, or a package manager.
 
 - A [Tailscale](https://tailscale.com) account with MagicDNS and HTTPS
   certificates enabled. Both are switches in the Tailscale admin console.
-- Podman or Docker, and a Linux kernel with Landlock support.
+- Podman or Docker, and a Linux kernel with Landlock ABI 9 or newer.
 - Persistent storage for `/data` and `/state`, or an S3-compatible bucket for
   [state sync](docs/state-sync.md) and database backups when the host wipes
   them. The run command creates two named volumes.
 
 The container is single-uid (65532): no capabilities are needed, and each
-child process gets a Landlock filesystem allowlist so Vaultwarden and
-tailscaled cannot read `/state/control` or each other's writable paths.
+child process gets a Landlock filesystem allowlist and IPC scopes so
+Vaultwarden and tailscaled cannot read `/state/control`, connect to UNIX
+sockets outside their allowlisted paths, or signal sibling processes outside
+their domain.
 
 ## Quick start
 
@@ -47,8 +49,11 @@ tailscaled cannot read `/state/control` or each other's writable paths.
 
 3. Start the container. The `.env` file is mounted at the fixed path
    `/state/control/env`, not passed as container environment, so its secrets
-   stay out of `podman inspect`. Make sure the host file is readable by
-   container uid 65532 (for example mode `0644`).
+   stay out of `podman inspect`. Make it readable only by container uid
+   65532, for example `chown 65532:65532 .env && chmod 0600 .env` (rootless
+   Podman: `podman unshare chown 65532:65532 .env` and
+   `podman unshare chmod 0600 .env`). Other-user permission bits such as
+   host-owned `0644` log a warning and are accepted.
 
    ```sh
    podman run -d --name vaultwarden \

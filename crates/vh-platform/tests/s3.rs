@@ -31,6 +31,7 @@ struct FakeS3 {
     uploads: Mutex<BTreeMap<String, UploadParts>>,
     next_upload: AtomicUsize,
     fail_part_once: AtomicBool,
+    fail_initiate_once: AtomicBool,
     deny_part_always: AtomicBool,
     requests: Mutex<RequestLog>,
     addr: std::net::SocketAddr,
@@ -45,6 +46,7 @@ impl FakeS3 {
             uploads: Mutex::new(BTreeMap::new()),
             next_upload: AtomicUsize::new(1),
             fail_part_once: AtomicBool::new(false),
+            fail_initiate_once: AtomicBool::new(false),
             deny_part_always: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
             addr,
@@ -220,6 +222,10 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
 
     if method == "POST" {
         if query_value(query, "uploads").is_some() {
+            if server.fail_initiate_once.swap(false, Ordering::SeqCst) {
+                reply(&mut stream, 500, "Internal Server Error", b"", false);
+                return Ok(());
+            }
             let n = server.next_upload.fetch_add(1, Ordering::SeqCst);
             let upload_id = format!("upload-{n}");
             server
@@ -862,6 +868,30 @@ fn multipart_upload_retries_only_the_failed_part() {
     assert_eq!(count("PUT", "partNumber=2"), 2);
     assert_eq!(count("POST", "uploadId=upload-1"), 1);
     assert_eq!(count("DELETE", "uploadId="), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multipart_initiate_is_not_retried_on_transient_failure() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    server.fail_initiate_once.store(true, Ordering::SeqCst);
+    let dir = scratch("multipart-initiate");
+    let src = dir.join("large");
+    let size = 8 * 1024 * 1024 + 1024;
+    let good = write_large_file(&src, size);
+    let err = s
+        .put_file("team/large", &src, size as u64, &good, &ctx())
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Transient(_)), "got {err:?}");
+    let requests = server.requests.lock().unwrap();
+    let posts = requests
+        .iter()
+        .filter(|(method, target, _)| method == "POST" && target.contains("uploads="))
+        .count();
+    assert_eq!(posts, 1, "multipart initiation must not blindly retry");
+    assert!(server.uploads.lock().unwrap().is_empty());
+    assert!(!server.objects.lock().unwrap().contains_key("team/large"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

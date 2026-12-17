@@ -85,8 +85,11 @@ starting a new branch that silently replaces newer backups.
 ## Shutdown
 
 A graceful stop runs a final backup tick and state push within the persist
-budget, with separate bounded budgets so one slow operation does not starve
-the other. Failures are reported in logs and never reported as success.
+budget when the background reactor stops within its 2 s stop window; if it is
+still running, final persistence is skipped and logged to avoid concurrent
+writes. The two operations use separate bounded budgets so one slow operation
+does not starve the other. Failures are reported in logs and never reported
+as success.
 
 ## Rollback compatibility
 

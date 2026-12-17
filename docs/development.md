@@ -10,7 +10,8 @@ orchestration), and `vh-supervisor` (the `/entrypoint` binary). The legacy
 
 - Rust 1.100.0 (workspace MSRV in root `Cargo.toml`), rustfmt, clippy.
 - Podman for building/testing the container image.
-- A Linux host with Landlock for live integration checks of child spawn.
+- A Linux host with Landlock ABI 9 or newer for live integration checks of
+  child spawn.
 
 ## Workspace checks
 

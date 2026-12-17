@@ -228,7 +228,7 @@ fn backup_refuses_and_rolls_back_sidecars_on_manifest_conflict() {
 }
 
 #[test]
-fn backup_restores_sidecars_and_gcs_orphan_after_manifest_failure() {
+fn backup_restores_sidecars_and_removes_uncommitted_object_after_manifest_failure() {
     let root = scratch("manifest-failure");
     let l = layout(&root);
     let settings = settings_for(&l, "3");
@@ -261,8 +261,8 @@ fn backup_restores_sidecars_and_gcs_orphan_after_manifest_failure() {
             .list("team/backup/objects/", &ctx())
             .unwrap()
             .len(),
-        2,
-        "failed manifest left its uploaded object staged for the next cleanup"
+        1,
+        "failed manifest must remove its own uncommitted object"
     );
 
     let outcome = eng.tick(&ctx());
@@ -274,7 +274,43 @@ fn backup_restores_sidecars_and_gcs_orphan_after_manifest_failure() {
             .unwrap()
             .len(),
         2,
-        "orphan object must be garbage-collected on the next tick"
+        "committed manifest retains referenced objects"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn missing_manifest_never_deletes_retained_backup_objects() {
+    let root = scratch("missing-manifest");
+    let l = layout(&root);
+    let settings = settings_for(&l, "3");
+    let store = ConflictStore {
+        inner: MemoryObjectStore::default(),
+        manifest_conflict: AtomicBool::new(false),
+        manifest_fail: AtomicBool::new(false),
+        competing_manifest: Vec::new(),
+    };
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    make_db(&l.db_path(), 2);
+    let eng = BackupEngine::new(&settings, &store, &clock).unwrap();
+    assert_eq!(eng.tick(&ctx()), BackupOutcome::Persisted { generation: 1 });
+    let first = read_manifest(&store.inner).latest().unwrap().id.clone();
+    let first_key = format!("team/backup/objects/{first}");
+    store.inner.delete("team/backup/manifest", &ctx()).unwrap();
+
+    let outcome = eng.tick(&ctx());
+    assert_eq!(outcome, BackupOutcome::Persisted { generation: 1 });
+    assert!(
+        store.inner.head(&first_key, &ctx()).unwrap().is_some(),
+        "a 404 manifest must not trigger deletion of stored objects"
+    );
+    assert_eq!(
+        store
+            .inner
+            .list("team/backup/objects/", &ctx())
+            .unwrap()
+            .len(),
+        2
     );
     let _ = std::fs::remove_dir_all(&root);
 }

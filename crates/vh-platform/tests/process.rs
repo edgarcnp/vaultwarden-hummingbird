@@ -282,6 +282,30 @@ fn write_allowlist_allows_creation_only_in_writable_roots() {
 }
 
 #[test]
+fn sandboxed_child_cannot_signal_a_sibling_outside_its_domain() {
+    let mut sibling = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .expect("spawn unsandboxed sibling");
+    let pid = sibling.id().to_string();
+    let host = SystemProcessHost;
+    let child = host
+        .spawn(&spec("/bin/sh", &["-c", "kill -TERM \"$1\"", "sh", &pid]))
+        .expect("spawn sandboxed child");
+    let status = exited(child.wait(Duration::from_secs(5)));
+    assert!(
+        !status.success(),
+        "signal to a process outside the Landlock domain must be denied"
+    );
+    assert!(
+        sibling.try_wait().unwrap().is_none(),
+        "sibling must still be running"
+    );
+    let _ = sibling.kill();
+    let _ = sibling.wait();
+}
+
+#[test]
 fn signaling_an_exited_child_is_a_noop() {
     let host = SystemProcessHost;
     let child = host

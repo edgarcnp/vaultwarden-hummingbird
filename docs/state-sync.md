@@ -81,8 +81,10 @@ tombstones, and object listing, and plans the change:
 ## Limits and test-mode stores
 
 - The S3 adapter uses a single streaming PUT for objects up to 8 MiB and
-  multipart uploads above that, with 8 MiB parts, per-part transient retries,
-  and best-effort abort cleanup on failure. Deletes are sequential; list
+  multipart uploads above that, with 8 MiB parts, a single-attempt initiate,
+  per-part transient retries, and best-effort abort cleanup on failure.
+  Buckets should abort incomplete multipart uploads with a lifecycle rule.
+  Deletes are sequential; list
   pages/objects/bytes and transient retries are bounded within the operation
   deadline.
 - Manifest and tombstone writes require ETag returns and conditional PUT

@@ -16,7 +16,7 @@ use crate::scan::{MAX_OBJECT_BYTES, ScanError, scan_local};
 use crate::sync_paths::{destination, prepare_parent};
 use crate::sync_sidecars::SyncSidecars;
 
-const META_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const META_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreScope {
@@ -504,7 +504,8 @@ fn scope_matches(scope: RestoreScope, layout: &Layout, path: &RelativePath) -> b
 fn check_metadata_cap(label: &str, text: &str) -> Result<(), String> {
     if text.len() > META_MAX_BYTES {
         Err(format!(
-            "{label} exceeds the {META_MAX_BYTES}-byte read cap; refusing to publish"
+            "{label} is {} bytes, exceeding the {META_MAX_BYTES}-byte sync metadata limit; remove files or shorten paths",
+            text.len()
         ))
     } else {
         Ok(())
@@ -533,7 +534,10 @@ mod tests {
         let ok = "x".repeat(META_MAX_BYTES);
         assert!(check_metadata_cap("manifest", &ok).is_ok());
         let too_big = "x".repeat(META_MAX_BYTES + 1);
-        assert!(check_metadata_cap("manifest", &too_big).is_err());
-        assert!(check_metadata_cap("tombstones", &too_big).is_err());
+        for label in ["manifest", "tombstones"] {
+            let msg = check_metadata_cap(label, &too_big).unwrap_err();
+            assert!(msg.contains("sync metadata limit"), "{msg}");
+            assert!(msg.contains("remove files or shorten paths"), "{msg}");
+        }
     }
 }

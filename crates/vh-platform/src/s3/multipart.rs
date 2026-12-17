@@ -1,4 +1,5 @@
-//! S3 multipart upload: initiate, per-part retry, complete, and abort cleanup.
+//! S3 multipart upload: single-attempt initiate, per-part retry, complete, and
+//! abort cleanup.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -53,25 +54,27 @@ impl S3Store {
 
     fn initiate_upload(&self, key: &str, ctx: &Ctx) -> Result<String, StoreError> {
         let empty_hash = super::checked_hash(b"")?;
-        self.with_retry(ctx, || {
-            let response = self.send_body(
-                "POST",
-                key,
-                vec![("uploads".to_string(), String::new())],
-                b"",
-                &empty_hash,
-                ctx,
-            )?;
-            let status = response.status().as_u16();
-            if !(200..300).contains(&status) {
-                return Err(status_error(status));
-            }
-            let bytes = Self::read_capped(response, META_CAP, ctx)?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| {
-                StoreError::Permanent("initiate multipart upload response is not UTF-8".into())
-            })?;
-            parse_upload_id(text).map_err(StoreError::Permanent)
-        })
+        // CreateMultipartUpload is not idempotent: a blind retry after an
+        // ambiguous response would leave the first upload ID unknown. Fail the
+        // upload instead; bucket lifecycle rules should abort incomplete
+        // multipart uploads.
+        let response = self.send_body(
+            "POST",
+            key,
+            vec![("uploads".to_string(), String::new())],
+            b"",
+            &empty_hash,
+            ctx,
+        )?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(status_error(status));
+        }
+        let bytes = Self::read_capped(response, META_CAP, ctx)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            StoreError::Permanent("initiate multipart upload response is not UTF-8".into())
+        })?;
+        parse_upload_id(text).map_err(StoreError::Permanent)
     }
 
     fn upload_part_once(

@@ -4,13 +4,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use vh_domain::ctx::Ctx;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum SqliteError {
@@ -172,13 +169,8 @@ pub fn import(staged: &Path, db_path: &Path, ctx: &Ctx) -> Result<(), ImportErro
         false => return Err(ImportError::Local),
     }
     let parent = db_path.parent().ok_or(ImportError::Local)?;
-    let name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(ImportError::Local)?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.restore-{}-{seq}", std::process::id()));
-    let result = publish_copy(staged, db_path, &temp, ctx);
+    let (temp, dst) = create_restore_temp(parent)?;
+    let result = publish_copy(staged, db_path, &temp, dst, ctx);
     let _ = std::fs::remove_file(&temp);
     result?;
     let live = File::open(db_path).map_err(|_| ImportError::Local)?;
@@ -230,15 +222,32 @@ fn live_is_empty(db_path: &Path, ctx: &Ctx) -> Result<bool, ImportError> {
     }
 }
 
-fn publish_copy(staged: &Path, db_path: &Path, temp: &Path, ctx: &Ctx) -> Result<(), ImportError> {
+fn create_restore_temp(parent: &Path) -> Result<(PathBuf, File), ImportError> {
+    for _ in 0..8 {
+        let temp = parent.join(crate::fs::temp_file_name());
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(&temp)
+        {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ImportError::Local),
+        }
+    }
+    Err(ImportError::Local)
+}
+
+fn publish_copy(
+    staged: &Path,
+    db_path: &Path,
+    temp: &Path,
+    mut dst: File,
+    ctx: &Ctx,
+) -> Result<(), ImportError> {
     let mut src = crate::fs::open_read_nofollow(staged).map_err(|_| ImportError::Local)?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(temp)
-        .map_err(|_| ImportError::Local)?;
     let mut buf = [0u8; 64 * 1024];
     loop {
         if ctx.check().is_err() {

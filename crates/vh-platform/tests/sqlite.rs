@@ -95,7 +95,36 @@ fn dump_then_import_round_trips_data_with_exact_modes_and_cleans_wal_siblings() 
     let leftovers: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains("restore"))
+        .filter(|n| n.contains("restore") || n.starts_with(".vh-tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp restore files left: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_staging_is_not_blocked_by_predictable_legacy_names() {
+    let dir = scratch("staging-name");
+    let source = dir.join("source.sqlite3");
+    make_db(&source, 4);
+    let staged = dir.join("staged.sqlite3");
+    dump(&source, &staged, &ctx()).unwrap();
+    let target = dir.join("target.sqlite3");
+    let legacy_dir = dir.join(format!(".target.sqlite3.restore-{}-0", std::process::id()));
+    std::fs::create_dir(&legacy_dir).unwrap();
+
+    import(&staged, &target, &ctx()).unwrap();
+    assert_eq!(row_count(&target), 4);
+    assert!(
+        legacy_dir.is_dir(),
+        "unrelated legacy directory must not be removed"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".vh-tmp-"))
         .collect();
     assert!(
         leftovers.is_empty(),

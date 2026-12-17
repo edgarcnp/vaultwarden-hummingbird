@@ -41,7 +41,7 @@ key, or a host that already gives an attacker root is not a container escape.
   answers only `/alive`.
 - The supervisor is PID 1, runs as uid 65532 with no capabilities and
   `no_new_privs`, and isolates each child with a per-child Landlock
-  filesystem allowlist.
+  filesystem allowlist and signal/abstract-UNIX-socket scopes (ABI 9+).
 - The S3 bucket holds the node identity, signing keys, and vault files. Treat
   write access to it as equivalent to access to the vault.
 - An env file with other-user permission bits (for example a host-owned

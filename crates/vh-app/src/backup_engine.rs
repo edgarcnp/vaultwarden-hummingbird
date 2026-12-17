@@ -1,13 +1,14 @@
 //! SQLite backup engine: periodic dumps and newest-first boot restore.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use vh_domain::backup::{
     AfterCandidate, BackupId, BackupManifest, CandidateVerdict, DumpFingerprint, RestorePlan,
     TickError, TickInput, TickOutcome, adopt_generation, after_candidate, plan_restore, plan_tick,
 };
 use vh_domain::config::{S3Settings, Settings};
-use vh_domain::ctx::Ctx;
+use vh_domain::ctx::{Cancel, Ctx};
 use vh_domain::paths::Layout;
 use vh_domain::ports::{Expect, ObjectStore, StoreError};
 use vh_domain::time::Clock;
@@ -165,32 +166,14 @@ impl<'a> BackupEngine<'a> {
             .map_err(OpError::Failed)
     }
 
-    /// Delete backup objects no longer referenced by the remote manifest, so
-    /// failed manifest publishes and interrupted eviction cleanups do not
-    /// accumulate objects forever.
-    fn cleanup_unreferenced_objects(
-        &self,
-        manifest: Option<&BackupManifest>,
-        ctx: &Ctx,
-    ) -> Result<(), OpError> {
-        let prefix = self.key("backup/objects/");
-        let listed = self.store.list(&prefix, ctx)?;
-        let referenced: std::collections::BTreeSet<&str> = manifest
-            .into_iter()
-            .flat_map(|manifest| manifest.entries())
-            .map(|entry| entry.id.as_str())
-            .collect();
-        let stale: Vec<String> = listed
-            .into_iter()
-            .filter_map(|object| {
-                let id = object.key.strip_prefix(&prefix)?;
-                (!referenced.contains(id)).then_some(object.key)
-            })
-            .collect();
-        if !stale.is_empty() {
-            self.store.delete_many(&stale, ctx)?;
+    /// Remove this tick's object when the manifest did not commit it. The
+    /// backup ID is unique to this dump, so deleting the exact key cannot
+    /// touch an object referenced by a concurrent writer's manifest.
+    fn discard_uncommitted_object(&self, key: &str) {
+        let ctx = Ctx::timeout(Duration::from_secs(10), Cancel::new());
+        if let Err(err) = self.store.delete(key, &ctx) {
+            eprintln!("supervisor: cannot remove uncommitted backup object: {err}");
         }
-        Ok(())
     }
 
     /// Adopt the bucket's newest backup generation as local lineage.
@@ -259,7 +242,6 @@ impl<'a> BackupEngine<'a> {
         let local_dump = DumpFingerprint { hash, size };
 
         let remote_manifest = self.read_manifest(ctx)?;
-        self.cleanup_unreferenced_objects(remote_manifest.as_ref().map(|m| &m.manifest), ctx)?;
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3).map_err(OpError::Failed)?;
         if let Some(intent) = load_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)? {
             let accepted = remote_manifest
@@ -334,19 +316,27 @@ impl<'a> BackupEngine<'a> {
         sidecars.lineage = Some(plan.generation);
         sidecars.last_hash = Some(plan.last_hash.clone());
         let object_key = self.key(&format!("backup/objects/{}", plan.upload.id));
-        self.store.put_file(
+        if let Err(err) = self.store.put_file(
             &object_key,
             &stage_path,
             plan.upload.size,
             &plan.upload.hash,
             ctx,
-        )?;
+        ) {
+            self.discard_uncommitted_object(&object_key);
+            return Err(err.into());
+        }
         if ctx.check().is_err() {
+            self.discard_uncommitted_object(&object_key);
             return Err(OpError::Aborted);
         }
         // The lineage sidecar is durable before the manifest advances.
-        self.save_sidecars(&sidecars, ctx)?;
+        if let Err(err) = self.save_sidecars(&sidecars, ctx) {
+            self.discard_uncommitted_object(&object_key);
+            return Err(err);
+        }
         if ctx.check().is_err() {
+            self.discard_uncommitted_object(&object_key);
             return Err(OpError::Aborted);
         }
         if plan.manifest_changed {
@@ -359,7 +349,9 @@ impl<'a> BackupEngine<'a> {
             ) {
                 Ok(()) => {}
                 Err(StoreError::Conflict) => {
-                    if let Err(err) = previous_sidecars.save_exact(&self.layout, self.s3) {
+                    let rollback = previous_sidecars.save_exact(&self.layout, self.s3);
+                    self.discard_uncommitted_object(&object_key);
+                    if let Err(err) = rollback {
                         eprintln!(
                             "supervisor: cannot restore backup sidecars after conflict: {err}"
                         );
@@ -372,7 +364,9 @@ impl<'a> BackupEngine<'a> {
                     ));
                 }
                 Err(err) => {
-                    if let Err(save_err) = previous_sidecars.save_exact(&self.layout, self.s3) {
+                    let rollback = previous_sidecars.save_exact(&self.layout, self.s3);
+                    self.discard_uncommitted_object(&object_key);
+                    if let Err(save_err) = rollback {
                         eprintln!(
                             "supervisor: cannot restore backup sidecars after failure: {save_err}"
                         );
