@@ -27,12 +27,19 @@ pub struct Expect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedBytes {
+    pub bytes: Vec<u8>,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     Missing,
     Invalid(String),
     Transient(String),
     Permanent(String),
     Local(String),
+    Conflict,
     Aborted,
 }
 
@@ -44,6 +51,7 @@ impl fmt::Display for StoreError {
             StoreError::Transient(why) => write!(f, "transient store error: {why}"),
             StoreError::Permanent(why) => write!(f, "permanent store error: {why}"),
             StoreError::Local(why) => write!(f, "local store error: {why}"),
+            StoreError::Conflict => f.write_str("store object changed concurrently"),
             StoreError::Aborted => f.write_str("store operation aborted"),
         }
     }
@@ -70,6 +78,22 @@ pub trait ObjectStore: Send + Sync {
         max_bytes: usize,
         ctx: &Ctx,
     ) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Read bytes with an opaque version token for conditional replacement.
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<VersionedBytes>, StoreError>;
+    /// Replace bytes only when the current version matches; None requires
+    /// the object to be absent. Returns Conflict on any mismatch.
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError>;
     fn get_to_file(
         &self,
         key: &str,

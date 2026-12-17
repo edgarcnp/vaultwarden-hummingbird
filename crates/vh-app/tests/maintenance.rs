@@ -166,6 +166,29 @@ impl ObjectStore for BlockingStore {
         self.inner.get_bytes(key, max_bytes, ctx)
     }
 
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::VersionedBytes>, StoreError> {
+        let (lock, cv) = &self.entered;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        self.wait_for_release(ctx)?;
+        self.inner.get_bytes_versioned(key, max_bytes, ctx)
+    }
+
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        self.inner.put_bytes_versioned(key, bytes, expected, ctx)
+    }
+
     fn get_to_file(
         &self,
         key: &str,

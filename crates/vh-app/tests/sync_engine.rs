@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vh_app::sync_engine::{RestoreScope, SyncEngine, SyncOutcome};
@@ -7,6 +7,7 @@ use vh_domain::config::{Settings, resolve};
 use vh_domain::ctx::{Cancel, Ctx};
 use vh_domain::paths::Layout;
 use vh_domain::ports::ObjectStore;
+use vh_domain::ports::VersionedBytes;
 use vh_domain::time::{Clock, Timestamp};
 use vh_platform::memory_store::MemoryObjectStore;
 
@@ -509,6 +510,23 @@ impl ObjectStore for AbortStore {
     ) -> Result<Option<Vec<u8>>, vh_domain::ports::StoreError> {
         self.inner.get_bytes(key, max, ctx)
     }
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<VersionedBytes>, vh_domain::ports::StoreError> {
+        self.inner.get_bytes_versioned(key, max, ctx)
+    }
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_bytes_versioned(key, bytes, expected, ctx)
+    }
     fn get_to_file(
         &self,
         _key: &str,
@@ -604,4 +622,137 @@ fn restore_abort_flushes_incomplete_markers_with_a_fresh_context() {
     );
     let _ = std::fs::remove_dir_all(&producer_root);
     let _ = std::fs::remove_dir_all(&consumer_root);
+}
+
+struct ConflictStore {
+    inner: MemoryObjectStore,
+    manifest_conflict: AtomicBool,
+    competing_manifest: Vec<u8>,
+}
+
+impl ObjectStore for ConflictStore {
+    fn put_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_bytes(key, bytes, ctx)
+    }
+    fn put_file(
+        &self,
+        key: &str,
+        path: &std::path::Path,
+        size: u64,
+        sha256: &vh_domain::content::ContentHash,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_file(key, path, size, sha256, ctx)
+    }
+    fn get_bytes(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<Vec<u8>>, vh_domain::ports::StoreError> {
+        self.inner.get_bytes(key, max, ctx)
+    }
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<VersionedBytes>, vh_domain::ports::StoreError> {
+        let read = self.inner.get_bytes_versioned(key, max, ctx)?;
+        if key == "team/manifest"
+            && self.manifest_conflict.swap(false, Ordering::SeqCst)
+            && read.is_some()
+        {
+            self.inner.put_bytes(key, &self.competing_manifest, ctx)?;
+        }
+        Ok(read)
+    }
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.put_bytes_versioned(key, bytes, expected, ctx)
+    }
+    fn get_to_file(
+        &self,
+        key: &str,
+        dst: &std::path::Path,
+        expect: &vh_domain::ports::Expect,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.get_to_file(key, dst, expect, ctx)
+    }
+    fn head(
+        &self,
+        key: &str,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::ObjectMeta>, vh_domain::ports::StoreError> {
+        self.inner.head(key, ctx)
+    }
+    fn list(
+        &self,
+        prefix: &str,
+        ctx: &Ctx,
+    ) -> Result<Vec<vh_domain::ports::ListedObject>, vh_domain::ports::StoreError> {
+        self.inner.list(prefix, ctx)
+    }
+    fn delete(&self, key: &str, ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete(key, ctx)
+    }
+    fn delete_many(&self, keys: &[String], ctx: &Ctx) -> Result<(), vh_domain::ports::StoreError> {
+        self.inner.delete_many(keys, ctx)
+    }
+}
+
+#[test]
+fn push_refuses_when_remote_manifest_changed_concurrently() {
+    let root = scratch("manifest-conflict");
+    let l = layout(&root);
+    let settings = settings_for(&l);
+    let store = ConflictStore {
+        inner: MemoryObjectStore::default(),
+        manifest_conflict: AtomicBool::new(false),
+        competing_manifest: b"concurrent-writer-manifest".to_vec(),
+    };
+    let clock = TestClock(Arc::new(Mutex::new(Timestamp::from_unix(1_700_000_000))));
+    write(&l.data_root().join("config.json"), b"v1");
+    let eng = SyncEngine::new(&settings, &store, &clock).unwrap();
+    assert_eq!(
+        eng.push(&ctx()),
+        SyncOutcome::Pushed {
+            uploaded: 1,
+            manifest_updated: true
+        }
+    );
+    let old_hash = vh_platform::hash::sha256_bytes(b"v1").unwrap();
+    let old_object = format!("team/objects/{old_hash}");
+    write(&l.data_root().join("config.json"), b"v2");
+    store.manifest_conflict.store(true, Ordering::SeqCst);
+
+    let outcome = eng.push(&ctx());
+    assert!(
+        matches!(&outcome, SyncOutcome::Refused(msg) if msg.contains("manifest")),
+        "got {outcome:?}"
+    );
+    assert_eq!(
+        store
+            .inner
+            .get_bytes("team/manifest", 1024, &ctx())
+            .unwrap()
+            .unwrap(),
+        b"concurrent-writer-manifest"
+    );
+    assert!(
+        store.inner.head(&old_object, &ctx()).unwrap().is_some(),
+        "optimistic conflict must not garbage-collect objects"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

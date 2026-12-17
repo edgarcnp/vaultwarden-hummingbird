@@ -1,5 +1,6 @@
 //! S3 ObjectStore adapter: SigV4, path or virtual-host style, capped streaming,
 //! bounded timeouts/retries, no redirects, and closed-by-default transport.
+mod multipart;
 mod request;
 mod sigv4;
 mod transfer;
@@ -15,7 +16,7 @@ use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider};
 use vh_domain::config::{Endpoint, S3Settings, parse_endpoint};
 use vh_domain::content::ContentHash;
 use vh_domain::ctx::Ctx;
-use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError};
+use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError, VersionedBytes};
 use vh_domain::time::Clock;
 
 use self::xml::parse_list;
@@ -35,6 +36,10 @@ const TIMEOUT_SEND_BODY: Duration = Duration::from_secs(300);
 const TIMEOUT_RECV_BODY: Duration = Duration::from_secs(300);
 const TIMEOUT_GLOBAL: Duration = Duration::from_secs(900);
 const TIMEOUT_PER_CALL: Duration = Duration::from_secs(600);
+
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
 
 pub struct S3Store {
     s3: S3Settings,
@@ -76,11 +81,7 @@ impl S3Store {
             return Err("virtual-host style requires a DNS endpoint host".into());
         }
         let mut tls = TlsConfig::builder().provider(TlsProvider::Rustls);
-        // ring's provider lacks post-quantum key exchange (rustls deprecation notice);
-        // we accept that trade-off to avoid the aws-lc-rs/cmake build dependency.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        tls = tls.unversioned_rustls_crypto_provider(Arc::new(provider));
+        tls = tls.unversioned_rustls_crypto_provider(tls_provider());
         if let Some(ca) = s3.ca_file() {
             let bytes = crate::fs::read_capped(ca, CA_CAP)
                 .map_err(|e| format!("cannot read S3 CA bundle: {e}"))?;
@@ -178,6 +179,29 @@ impl S3Store {
         Ok(response)
     }
 
+    fn put_bytes_inner(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        payload_hash: &str,
+        condition: Option<(&str, &str)>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        let signed = self.sign("PUT", Some(key), &[], payload_hash, ctx)?;
+        let mut request = with_budget(self.agent.put(&signed.url), ctx)
+            .header("Authorization", signed.auth.as_str())
+            .header("x-amz-date", signed.amz_date.as_str())
+            .header("x-amz-content-sha256", payload_hash);
+        if let Some((name, value)) = condition {
+            request = request.header(name, value);
+        }
+        let response = request.send(bytes).map_err(map_ureq)?;
+        if ctx.check().is_err() {
+            return Err(StoreError::Aborted);
+        }
+        check_status(&response)
+    }
+
     fn delete_once(&self, key: &str, ctx: &Ctx) -> Result<(), StoreError> {
         validate_key(key)?;
         let response = self.execute_once("DELETE", Some(key), Vec::new(), ctx)?;
@@ -207,6 +231,7 @@ fn map_ureq(error: ureq::Error) -> StoreError {
 fn status_error(status: u16) -> StoreError {
     match status {
         408 | 429 | 500..=599 => StoreError::Transient(format!("S3 status {status}")),
+        409 | 412 => StoreError::Conflict,
         _ => StoreError::Permanent(format!("S3 status {status}")),
     }
 }
@@ -233,17 +258,27 @@ impl ObjectStore for S3Store {
         }
         let payload_hash = checked_hash(bytes)?;
         self.with_retry(ctx, || {
-            let signed = self.sign("PUT", Some(key), &[], &payload_hash, ctx)?;
-            let response = with_budget(self.agent.put(&signed.url), ctx)
-                .header("Authorization", signed.auth.as_str())
-                .header("x-amz-date", signed.amz_date.as_str())
-                .header("x-amz-content-sha256", payload_hash.as_str())
-                .send(bytes)
-                .map_err(map_ureq)?;
-            if ctx.check().is_err() {
-                return Err(StoreError::Aborted);
-            }
-            check_status(&response)
+            self.put_bytes_inner(key, bytes, &payload_hash, None, ctx)
+        })
+    }
+
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        validate_key(key)?;
+        if ctx.check().is_err() {
+            return Err(StoreError::Aborted);
+        }
+        let payload_hash = checked_hash(bytes)?;
+        let condition = expected
+            .map(|version| ("If-Match", version))
+            .unwrap_or(("If-None-Match", "*"));
+        self.with_retry(ctx, || {
+            self.put_bytes_inner(key, bytes, &payload_hash, Some(condition), ctx)
         })
     }
 
@@ -276,6 +311,34 @@ impl ObjectStore for S3Store {
                 return Err(status_error(status));
             }
             Self::read_capped(response, max_bytes, ctx).map(Some)
+        })
+    }
+
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<VersionedBytes>, StoreError> {
+        validate_key(key)?;
+        self.with_retry(ctx, || {
+            let response = self.execute_once("GET", Some(key), Vec::new(), ctx)?;
+            let status = response.status().as_u16();
+            if status == 404 {
+                return Ok(None);
+            }
+            if !(200..300).contains(&status) {
+                return Err(status_error(status));
+            }
+            let version = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| StoreError::Permanent("missing etag header".into()))?;
+            let bytes = Self::read_capped(response, max_bytes, ctx)?;
+            Ok(Some(VersionedBytes { bytes, version }))
         })
     }
 
@@ -379,5 +442,23 @@ impl ObjectStore for S3Store {
             self.delete(key, ctx)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tls_provider;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn tls_provider_offers_post_quantum_key_exchange() {
+        let provider = tls_provider();
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519MLKEM768),
+            "provider must include X25519MLKEM768"
+        );
     }
 }

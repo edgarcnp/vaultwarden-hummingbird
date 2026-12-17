@@ -74,10 +74,12 @@ Any non-empty `VH_S3_*` key activates S3 and requires `VH_S3_ENDPOINT`,
 | `VH_S3_CA_FILE` | none | Absolute path inside `/state/control`, regular file, PEM bundle max 1 MiB. Replaces the built-in roots; include the full chain. |
 | `VH_S3_SYNC_INTERVAL` | `3600` | Seconds between periodic pushes; `0` disables periodic pushes. |
 
-TLS verification is never disabled. The client uses rustls with the `ring`
-provider (no post-quantum key exchange). Redirects are not followed. An S3
-account needs GET, PUT, HEAD, DELETE, and ListObjectsV2 permission on the
-bucket/prefix; the supervisor does not create the bucket.
+TLS verification is never disabled. The client uses rustls with the
+`aws-lc-rs` provider, offering hybrid post-quantum key exchange
+(X25519MLKEM768). Redirects are not followed. An S3 account needs GET, PUT,
+HEAD, DELETE, ListObjectsV2, and AbortMultipartUpload permission on the
+bucket/prefix; the endpoint must return ETags and support conditional PUT
+for manifest updates, and the supervisor does not create the bucket.
 
 ## Database backups
 

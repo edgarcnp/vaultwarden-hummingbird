@@ -98,7 +98,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # x86-64-v2 = RHEL 9 baseline (same tuning as the vaultwarden stage).
 # --locked: fail closed on lockfile drift. The clean-slate supervisor uses
-# rustls ring (no aws-lc-rs/cmake) and bundled SQLite through gcc/cc.
+# rustls with the aws-lc-rs provider (hybrid post-quantum key exchange) and
+# bundled SQLite through gcc/cc.
 RUN case "${TARGETARCH:-$(uname -m)}" in \
         amd64|x86_64) export RUSTFLAGS="-Ctarget-cpu=x86-64-v2" ;; \
     esac \

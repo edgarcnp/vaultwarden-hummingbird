@@ -398,6 +398,37 @@ impl ObjectStore for OrderStore {
     ) -> Result<Option<Vec<u8>>, vh_domain::ports::StoreError> {
         self.inner.get_bytes(key, max, ctx)
     }
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<vh_domain::ports::VersionedBytes>, vh_domain::ports::StoreError> {
+        self.inner.get_bytes_versioned(key, max, ctx)
+    }
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), vh_domain::ports::StoreError> {
+        if key.ends_with("backup/manifest") {
+            let has_lineage = std::fs::read_dir(&self.sidecars_dir)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("backup-lineage-")
+                    })
+                })
+                .unwrap_or(false);
+            self.sidecar_before_manifest
+                .store(has_lineage, Ordering::SeqCst);
+        }
+        self.inner.put_bytes_versioned(key, bytes, expected, ctx)
+    }
     fn get_to_file(
         &self,
         key: &str,

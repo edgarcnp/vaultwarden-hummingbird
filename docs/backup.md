@@ -21,17 +21,20 @@ VH_BACKUP_RESTORE=false
 3. Reject a zero-byte/non-regular dump, hash it (max 4 GiB), and plan the
    generation tick against local lineage/last-hash sidecars and the remote
    manifest.
-4. Upload the object, replace `P/backup/manifest` when it changed, delete
-   evicted objects, then persist local lineage and last-hash sidecars.
+4. Upload the object (multipart above 8 MiB with per-part retries and abort
+   cleanup), persist planned lineage and last-hash sidecars, then replace
+   `P/backup/manifest` with a conditional PUT against its last-read ETag. A
+   concurrent change refuses the tick and restores the previous sidecars.
+   After the manifest commits, delete evicted objects.
 5. If the process crashes after the remote manifest advances but before the
    local sidecars are saved, the next tick recovers lineage when local state
    matches the newest remote entry rather than refusing forever.
 
 An unchanged database is verified against the newest manifest entry (local
 last hash equals the dump hash, remote entry hash matches, and HEAD size
-matches) and skipped as `Unchanged`; the bucket's single-writer/trusted-storage
-assumption applies to content verification, and full content/hash
-verification happens on restore.
+matches) and skipped as `Unchanged`; conditional manifest writes reject a
+concurrent writer overwriting the manifest, but the bucket is still trusted
+single-writer storage and full content/hash verification happens on restore.
 
 ## Bucket layout
 
@@ -67,7 +70,9 @@ database at boot:
 
 `VH_BACKUP_ADOPT=true` is a one-boot remedy for adopting the bucket's newest
 generation when moving a volume or switching to an existing new-format
-bucket. Remove it after that boot.
+bucket. Remove it after that boot. Backup manifest writes require an S3
+endpoint that returns ETags and supports conditional PUT; a conflict is
+reported as refused and the next tick retries.
 
 ## Lineage guard
 

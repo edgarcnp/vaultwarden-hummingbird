@@ -58,6 +58,9 @@ over 1 GiB, and files that change during hashing), reads the remote manifest,
 tombstones, and object listing, and plans the change:
 
 - Objects are uploaded before the manifest or tombstones are replaced.
+- Manifest and tombstone replacements are conditional on the ETags read at
+  the start of the push. A concurrent change refuses the push with a clear
+  conflict message before local sidecars or garbage collection are updated.
 - An upload happens when the local file changed or its hash is missing from
   `remote_objects`; deleted remote objects are repaired on the next push.
 - `repair-<id>.set` forces re-upload of listed paths.
@@ -75,15 +78,19 @@ tombstones, and object listing, and plans the change:
 
 ## Limits and test-mode stores
 
-- The S3 adapter uses one PUT per object (no multipart uploads), sequential
-  deletes, bounded list pages/objects/bytes, and bounded transient retries
-  within the operation deadline.
-- A memory object store is used by tests; the S3 adapter enforces the same
-  key validation and verifies uploaded bytes.
-- The single-writer assumption: one supervisor owns a bucket/prefix. There is
-  no conditional-write/CAS fencing, so two live supervisors sharing a bucket
-  and prefix can overwrite each other's manifests and delete live objects.
-  Use one prefix per running instance.
+- The S3 adapter uses a single streaming PUT for objects up to 8 MiB and
+  multipart uploads above that, with 8 MiB parts, per-part transient retries,
+  and best-effort abort cleanup on failure. Deletes are sequential; list
+  pages/objects/bytes and transient retries are bounded within the operation
+  deadline.
+- Manifest and tombstone writes require ETag returns and conditional PUT
+  (`If-Match`/`If-None-Match`). A memory object store is used by tests; the
+  S3 adapter enforces the same key validation and verifies uploaded bytes.
+- The single-writer assumption remains: one supervisor owns a bucket/prefix.
+  Conditional metadata writes reject stale manifest/tombstone/backup manifest
+  replacements, but there is no lease or multi-writer merge, and concurrent
+  object uploads/deletes still race. Use one prefix per running instance and
+  an S3-compatible endpoint that supports ETags and conditional PUT.
 
 ## Bucket safety
 

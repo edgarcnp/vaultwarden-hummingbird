@@ -66,7 +66,7 @@ fn restore_intent_recovers_stale_lineage_on_next_tick() {
         BackupOutcome::Persisted { generation: 1 }
     );
     let manifest = producer.read_manifest(&ctx).unwrap().unwrap();
-    let entry = manifest.latest().unwrap();
+    let entry = manifest.manifest.latest().unwrap();
     if let Some(parent) = consumer_layout.db_path().parent() {
         std::fs::create_dir_all(parent).unwrap();
     }

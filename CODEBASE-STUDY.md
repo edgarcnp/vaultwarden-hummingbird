@@ -149,7 +149,7 @@ live S3 is not available in this environment and stays explicitly unverified.
 - Enforce a strict codec newline policy; validate strict missing-sidecar JSON
   and allowlist membership; validate `PushInput`.
 - Document the single-writer bucket assumption and the remaining operational
-  limits (no multipart, sequential delete, bulk restore retry limits).
+  limits (sequential delete, bulk restore retry limits).
 - Use `ureq` timeout/redirect configuration fully; trim unused `nix` features
   (`user`, `dir`, `poll` if unused); remove unused `fs::parent_dir`.
 - Fix the three baseline clippy lints (`resolve.rs:197`, `paths.rs:268`,
@@ -163,9 +163,12 @@ live S3 is not available in this environment and stays explicitly unverified.
   Vaultwarden, and no real cross-mount container test in this environment.
 - Landlock allowlists for the real tailscaled/Vaultwarden binaries are
   unverified beyond unit tests.
-- Multi-writer buckets remain unsupported and must be documented.
-- No multipart S3 uploads: large dumps/uploads are single PUTs within
-  configured size/time budgets.
+- Multi-writer buckets remain unsupported and must be documented. Follow-up
+  hardening adds ETag/If-Match conditional manifest, tombstone, and backup
+  manifest writes that fail closed on concurrent changes.
+- S3 uploads above 8 MiB use multipart uploads with per-part retries and abort
+  cleanup; conditional writes require an endpoint that returns ETags and
+  supports conditional PUT.
 
 ## Completion record
 

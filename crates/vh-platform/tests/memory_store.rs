@@ -172,3 +172,70 @@ fn cancelled_context_refuses_every_operation() {
         StoreError::Aborted
     );
 }
+
+#[test]
+fn conditional_put_requires_matching_version_and_absence() {
+    let store = MemoryObjectStore::default();
+    let ctx = ctx();
+    store
+        .put_bytes_versioned("meta/manifest", b"one", None, &ctx)
+        .unwrap();
+    assert_eq!(
+        store
+            .put_bytes_versioned("meta/manifest", b"two", None, &ctx)
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    let first = store
+        .get_bytes_versioned("meta/manifest", 100, &ctx)
+        .unwrap()
+        .expect("object");
+    assert_eq!(first.bytes, b"one");
+    assert!(!first.version.is_empty());
+
+    assert_eq!(
+        store
+            .put_bytes_versioned("meta/manifest", b"bad", Some("stale"), &ctx)
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    store
+        .put_bytes_versioned("meta/manifest", b"two", Some(&first.version), &ctx)
+        .unwrap();
+    let second = store
+        .get_bytes_versioned("meta/manifest", 100, &ctx)
+        .unwrap()
+        .expect("object");
+    assert_eq!(second.bytes, b"two");
+    assert_ne!(first.version, second.version);
+    assert_eq!(
+        store
+            .put_bytes_versioned("meta/manifest", b"stale", Some(&first.version), &ctx)
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        store
+            .put_bytes_versioned("meta/missing", b"x", Some(&second.version), &ctx)
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        store
+            .get_bytes_versioned("meta/missing", 100, &ctx)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .put_bytes_versioned("meta/missing", b"x", Some("nope"), &ctx)
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        store
+            .get_bytes_versioned("meta/missing", 100, &ctx)
+            .unwrap(),
+        None
+    );
+}

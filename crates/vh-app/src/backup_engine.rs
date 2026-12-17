@@ -67,6 +67,11 @@ impl Drop for TempFile {
     }
 }
 
+struct StoredBackupManifest {
+    manifest: BackupManifest,
+    version: String,
+}
+
 pub struct BackupEngine<'a> {
     layout: Layout,
     s3: &'a S3Settings,
@@ -101,18 +106,21 @@ impl<'a> BackupEngine<'a> {
         self.key(&format!("backup/objects/{id}"))
     }
 
-    fn read_manifest(&self, ctx: &Ctx) -> Result<Option<BackupManifest>, OpError> {
-        let Some(bytes) =
+    fn read_manifest(&self, ctx: &Ctx) -> Result<Option<StoredBackupManifest>, OpError> {
+        let Some(object) =
             self.store
-                .get_bytes(&self.key("backup/manifest"), META_MAX_BYTES, ctx)?
+                .get_bytes_versioned(&self.key("backup/manifest"), META_MAX_BYTES, ctx)?
         else {
             return Ok(None);
         };
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(&object.bytes)
             .map_err(|_| OpError::Failed("backup manifest is not UTF-8".into()))?;
         let manifest = BackupManifest::decode(text, META_MAX_BYTES)
             .map_err(|e| OpError::Failed(format!("invalid backup manifest: {e}")))?;
-        Ok(Some(manifest))
+        Ok(Some(StoredBackupManifest {
+            manifest,
+            version: object.version,
+        }))
     }
 
     fn stage_path(&self, prefix: &str) -> Result<PathBuf, OpError> {
@@ -166,7 +174,7 @@ impl<'a> BackupEngine<'a> {
             OpError::Aborted => "backup adopt aborted".to_string(),
             OpError::Failed(msg) => msg,
         })?;
-        let Some(generation) = adopt_generation(manifest.as_ref()) else {
+        let Some(generation) = adopt_generation(manifest.as_ref().map(|m| &m.manifest)) else {
             return Ok(None);
         };
         let mut sidecars = BackupSidecars::load(&self.layout, self.s3)?;
@@ -222,7 +230,7 @@ impl<'a> BackupEngine<'a> {
         if let Some(intent) = load_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)? {
             let accepted = remote_manifest
                 .as_ref()
-                .and_then(|m| m.latest())
+                .and_then(|m| m.manifest.latest())
                 .is_some_and(|entry| entry.generation >= intent.generation);
             if accepted {
                 sidecars.lineage = Some(
@@ -235,7 +243,7 @@ impl<'a> BackupEngine<'a> {
             }
             clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
         }
-        if let Some(newest) = remote_manifest.as_ref().and_then(|m| m.latest())
+        if let Some(newest) = remote_manifest.as_ref().and_then(|m| m.manifest.latest())
             && sidecars
                 .lineage
                 .is_none_or(|known| known < newest.generation)
@@ -246,7 +254,7 @@ impl<'a> BackupEngine<'a> {
             sidecars.lineage = Some(newest.generation);
             self.save_sidecars_fresh(&sidecars)?;
         }
-        let newest_remote_ok = match remote_manifest.as_ref().and_then(|m| m.latest()) {
+        let newest_remote_ok = match remote_manifest.as_ref().and_then(|m| m.manifest.latest()) {
             Some(entry) => match self.store.head(&self.object_key(&entry.id), ctx)? {
                 Some(meta) => meta.size == entry.size,
                 None => false,
@@ -256,7 +264,7 @@ impl<'a> BackupEngine<'a> {
         let new_id = self.next_id()?;
         let input = TickInput {
             db_empty: false,
-            remote_manifest,
+            remote_manifest: remote_manifest.as_ref().map(|m| m.manifest.clone()),
             lineage: sidecars.lineage,
             local_dump: Some(local_dump),
             previous_hash: sidecars.last_hash.clone(),
@@ -285,12 +293,12 @@ impl<'a> BackupEngine<'a> {
         if ctx.check().is_err() {
             return Err(OpError::Aborted);
         }
+        let previous_sidecars = BackupSidecars {
+            lineage: sidecars.lineage,
+            last_hash: sidecars.last_hash.clone(),
+        };
         sidecars.lineage = Some(plan.generation);
         sidecars.last_hash = Some(plan.last_hash.clone());
-        self.save_sidecars(&sidecars, ctx)?;
-        if ctx.check().is_err() {
-            return Err(OpError::Aborted);
-        }
         let object_key = self.key(&format!("backup/objects/{}", plan.upload.id));
         self.store.put_file(
             &object_key,
@@ -299,12 +307,38 @@ impl<'a> BackupEngine<'a> {
             &plan.upload.hash,
             ctx,
         )?;
+        if ctx.check().is_err() {
+            return Err(OpError::Aborted);
+        }
+        // The lineage sidecar is durable before the manifest advances.
+        self.save_sidecars(&sidecars, ctx)?;
+        if ctx.check().is_err() {
+            return Err(OpError::Aborted);
+        }
         if plan.manifest_changed {
-            self.store.put_bytes(
+            let expected = remote_manifest.as_ref().map(|m| m.version.as_str());
+            match self.store.put_bytes_versioned(
                 &self.key("backup/manifest"),
                 plan.manifest.encode().as_bytes(),
+                expected,
                 ctx,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(StoreError::Conflict) => {
+                    if let Err(err) = previous_sidecars.save_exact(&self.layout, self.s3) {
+                        eprintln!(
+                            "supervisor: cannot restore backup sidecars after conflict: {err}"
+                        );
+                        return Ok(BackupOutcome::Failed(format!(
+                            "backup manifest changed concurrently and sidecar rollback failed: {err}"
+                        )));
+                    }
+                    return Ok(BackupOutcome::Refused(
+                        "remote backup manifest changed concurrently; retry backup".into(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         if !plan.evicted.is_empty() {
             let keys: Vec<String> = plan
@@ -338,14 +372,15 @@ impl<'a> BackupEngine<'a> {
             return Ok(RestoreOutcome::NotNeeded);
         }
         let manifest = self.read_manifest(ctx)?;
-        let (entries, continuity) = match plan_restore(local_empty, manifest.as_ref()) {
-            RestorePlan::NotEmpty => return Ok(RestoreOutcome::NotNeeded),
-            RestorePlan::NoBackups => return Ok(RestoreOutcome::NoBackups),
-            RestorePlan::Candidates {
-                entries,
-                continuity,
-            } => (entries, continuity),
-        };
+        let (entries, continuity) =
+            match plan_restore(local_empty, manifest.as_ref().map(|m| &m.manifest)) {
+                RestorePlan::NotEmpty => return Ok(RestoreOutcome::NotNeeded),
+                RestorePlan::NoBackups => return Ok(RestoreOutcome::NoBackups),
+                RestorePlan::Candidates {
+                    entries,
+                    continuity,
+                } => (entries, continuity),
+            };
         clear_restore_intent(&self.layout, self.s3).map_err(OpError::Failed)?;
         let data_root = self.layout.data_root();
         fs::ensure_root_dir(data_root, 0o770)

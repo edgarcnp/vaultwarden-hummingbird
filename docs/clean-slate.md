@@ -94,11 +94,12 @@ requires `VH_S3_ENDPOINT`, `VH_S3_BUCKET`, `VH_S3_ACCESS_KEY`, and
 | `VH_S3_SYNC_INTERVAL` | `3600` | Seconds between periodic state pushes; `0` disables periodic pushes. |
 
 TLS verification is never disabled. A custom CA bundle replaces, rather than
-adds to, the built-in roots. The client uses rustls with the `ring` provider
-to avoid the `aws-lc-rs`/CMake build dependency; `ring` has no
-post-quantum key exchange. The S3 operations require object GET, PUT, HEAD,
-DELETE, and ListObjectsV2; the supervisor does not create or configure the
-bucket.
+adds to, the built-in roots. The client uses rustls with the `aws-lc-rs`
+provider, offering hybrid post-quantum key exchange (X25519MLKEM768). The S3
+operations require object GET, PUT, HEAD, DELETE, ListObjectsV2, and
+AbortMultipartUpload; the endpoint must return ETags and support conditional
+PUT for manifest updates, and the supervisor does not create or configure
+the bucket.
 
 ### Backup keys
 
@@ -297,14 +298,19 @@ once; run `vh-supervisor --healthcheck` and verify logs.
   are an exact allowlist of `/dev/{null,zero,random,urandom,tty}` rather
   than the whole `/dev` tree. `/proc` is not allowed as a directory;
   children may read only their own `/proc/self`.
-- The bucket/prefix has a single writer and is trusted storage. There is no
-  conditional-write/CAS fencing; two live supervisors sharing a bucket and
-  prefix can overwrite each other's manifests or delete live objects. S3
-  uploads are whole-request streaming (no multipart uploads) and delete-many
-  is sequential. Network calls are bounded by connect/body/per-call/global
-  timeouts derived from the operation deadline; cancellation is checked
-  around requests and while streaming, not mid-syscall. The ring TLS provider
-  has no post-quantum key exchange.
+- The bucket/prefix has a single writer and is trusted storage. Manifest,
+  tombstones, and backup manifest updates use conditional PUT
+  (`If-Match`/`If-None-Match`) against the last-read ETag and fail closed on a
+  concurrent change before sidecars or garbage collection are updated.
+  There is no lease or multi-writer merge: two live supervisors sharing a
+  bucket and prefix still race on immutable object uploads and deletes. S3
+  uploads above 8 MiB use multipart uploads with per-part transient retries
+  and best-effort abort cleanup; smaller uploads remain a single streaming
+  PUT, and delete-many is sequential. Network calls are bounded by
+  connect/body/per-call/global timeouts derived from the operation deadline;
+  cancellation is checked around requests and while streaming, not
+  mid-syscall. TLS uses rustls with the `aws-lc-rs` provider and hybrid
+  post-quantum key exchange (X25519MLKEM768).
 - Boot sweeps stale files in `/state/control/staging` without following
   symlinks; an unexpected directory there fails boot closed. The reactor stop
   is bounded and logs/detaches if a task is stuck.

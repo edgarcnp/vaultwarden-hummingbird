@@ -102,6 +102,29 @@ impl BackupSidecars {
         Ok(Self { lineage, last_hash })
     }
 
+    /// Persist the exact snapshot, removing a sidecar that was absent before.
+    pub fn save_exact(&self, layout: &Layout, s3: &S3Settings) -> Result<(), String> {
+        let id = sidecar_identity(s3)?;
+        let dir = layout.sidecars_dir();
+        fs::ensure_dir(&dir, 0o700).map_err(|e| format!("cannot create sidecar dir: {e}"))?;
+        let lineage_path = dir.join(format!("backup-lineage-{id}.txt"));
+        match self.lineage {
+            Some(generation) => {
+                write_if_changed(&lineage_path, encode_lineage(generation).as_bytes())?
+            }
+            None => remove_if_present(&lineage_path)?,
+        }
+        let last_path = dir.join(format!("backup-last-{id}.txt"));
+        match &self.last_hash {
+            Some(hash) => {
+                let body = format!("{LAST_HEADER}\n{hash}\n");
+                write_if_changed(&last_path, body.as_bytes())?;
+            }
+            None => remove_if_present(&last_path)?,
+        }
+        Ok(())
+    }
+
     pub fn save(&self, layout: &Layout, s3: &S3Settings, ctx: &Ctx) -> Result<(), String> {
         ctx.check()
             .map_err(|_| "sidecar save aborted".to_string())?;
@@ -119,6 +142,14 @@ impl BackupSidecars {
             write_if_changed(&dir.join(format!("backup-last-{id}.txt")), body.as_bytes())?;
         }
         Ok(())
+    }
+}
+
+fn remove_if_present(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove sidecar: {e}")),
     }
 }
 

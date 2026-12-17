@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vh_domain::config::resolve;
@@ -24,9 +24,14 @@ impl Clock for TestClock {
 }
 
 type RequestLog = Vec<(String, String, BTreeMap<String, String>)>;
+type UploadParts = BTreeMap<u32, (Vec<u8>, String)>;
 
 struct FakeS3 {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    uploads: Mutex<BTreeMap<String, UploadParts>>,
+    next_upload: AtomicUsize,
+    fail_part_once: AtomicBool,
+    deny_part_always: AtomicBool,
     requests: Mutex<RequestLog>,
     addr: std::net::SocketAddr,
 }
@@ -37,6 +42,10 @@ impl FakeS3 {
         let addr = listener.local_addr().unwrap();
         let server = Arc::new(Self {
             objects: Mutex::new(BTreeMap::new()),
+            uploads: Mutex::new(BTreeMap::new()),
+            next_upload: AtomicUsize::new(1),
+            fail_part_once: AtomicBool::new(false),
+            deny_part_always: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
             addr,
         });
@@ -94,15 +103,78 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn reply(stream: &mut TcpStream, code: u16, text: &str, body: &[u8], head: bool) {
-    let header = format!(
-        "HTTP/1.1 {code} {text}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+fn query_value(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(key) == name).then(|| percent_decode(value))
+    })
+}
+
+fn xml_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let rest = &block[start..];
+    let end = rest.find(&close)?;
+    Some(
+        rest[..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
+    )
+}
+
+fn completed_parts(body: &str) -> Option<Vec<(u32, String)>> {
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<Part>") {
+        let after = &rest[start + "<Part>".len()..];
+        let end = after.find("</Part>")?;
+        let block = &after[..end];
+        let number = xml_tag(block, "PartNumber")?.parse::<u32>().ok()?;
+        let etag = xml_tag(block, "ETag")?;
+        if etag.is_empty() {
+            return None;
+        }
+        parts.push((number, etag));
+        rest = &after[end + "</Part>".len()..];
+    }
+    Some(parts)
+}
+
+fn etag(bytes: &[u8]) -> String {
+    format!(
+        "\"{}\"",
+        vh_platform::hash::sha256_bytes(bytes).unwrap().as_str()
+    )
+}
+
+fn reply_headers(
+    stream: &mut TcpStream,
+    code: u16,
+    text: &str,
+    body: &[u8],
+    head: bool,
+    extra: &[(&str, &str)],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {code} {text}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in extra {
+        header.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header.push_str("\r\n");
     let _ = stream.write_all(header.as_bytes());
     if !head {
         let _ = stream.write_all(body);
     }
+}
+
+fn reply(stream: &mut TcpStream, code: u16, text: &str, body: &[u8], head: bool) {
+    reply_headers(stream, code, text, body, head, &[]);
 }
 
 fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
@@ -136,7 +208,7 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
         .requests
         .lock()
         .unwrap()
-        .push((method.clone(), target.clone(), headers));
+        .push((method.clone(), target.clone(), headers.clone()));
 
     let (raw_path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
@@ -145,6 +217,58 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
     let path = percent_decode(raw_path);
     let rest = path.strip_prefix("/bucket").unwrap_or(&path);
     let key = rest.trim_start_matches('/').to_string();
+
+    if method == "POST" {
+        if query_value(query, "uploads").is_some() {
+            let n = server.next_upload.fetch_add(1, Ordering::SeqCst);
+            let upload_id = format!("upload-{n}");
+            server
+                .uploads
+                .lock()
+                .unwrap()
+                .insert(upload_id.clone(), BTreeMap::new());
+            let body = format!(
+                "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>{key}</Key><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+            );
+            reply(&mut stream, 200, "OK", body.as_bytes(), false);
+            return Ok(());
+        }
+        if let Some(upload_id) = query_value(query, "uploadId") {
+            let upload = server.uploads.lock().unwrap().remove(&upload_id);
+            let Some(parts) = upload else {
+                reply(&mut stream, 404, "NoSuchUpload", b"", false);
+                return Ok(());
+            };
+            let Some(requested) = completed_parts(std::str::from_utf8(&body).unwrap_or("")) else {
+                reply(&mut stream, 400, "InvalidRequest", b"", false);
+                return Ok(());
+            };
+            let mut assembled = Vec::new();
+            for (number, etag) in requested {
+                let Some((part, stored_etag)) = parts.get(&number) else {
+                    reply(&mut stream, 400, "InvalidPart", b"", false);
+                    return Ok(());
+                };
+                if stored_etag != &etag {
+                    reply(&mut stream, 400, "InvalidPart", b"", false);
+                    return Ok(());
+                }
+                assembled.extend_from_slice(part);
+            }
+            server
+                .objects
+                .lock()
+                .unwrap()
+                .insert(key.clone(), assembled);
+            let response = format!(
+                "<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>{key}</Key><ETag>\"done\"</ETag></CompleteMultipartUploadResult>"
+            );
+            reply(&mut stream, 200, "OK", response.as_bytes(), false);
+            return Ok(());
+        }
+        reply(&mut stream, 405, "Method Not Allowed", b"", false);
+        return Ok(());
+    }
 
     if method == "GET" && query.contains("list-type=2") {
         let prefix = query
@@ -172,8 +296,44 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
     let is_head = method == "HEAD";
     match method.as_str() {
         "PUT" => {
-            server.objects.lock().unwrap().insert(key, body);
-            reply(&mut stream, 200, "OK", b"", false);
+            if let Some(upload_id) = query_value(query, "uploadId") {
+                let number = query_value(query, "partNumber").and_then(|v| v.parse::<u32>().ok());
+                let Some(number) = number else {
+                    reply(&mut stream, 400, "InvalidRequest", b"", false);
+                    return Ok(());
+                };
+                if number == 2 && server.deny_part_always.load(Ordering::SeqCst) {
+                    reply(&mut stream, 403, "Forbidden", b"", false);
+                    return Ok(());
+                }
+                if number == 2 && server.fail_part_once.swap(false, Ordering::SeqCst) {
+                    reply(&mut stream, 500, "Internal Server Error", b"", false);
+                    return Ok(());
+                }
+                let mut uploads = server.uploads.lock().unwrap();
+                let Some(parts) = uploads.get_mut(&upload_id) else {
+                    reply(&mut stream, 404, "NoSuchUpload", b"", false);
+                    return Ok(());
+                };
+                let part_etag = etag(&body);
+                parts.insert(number, (body, part_etag.clone()));
+                drop(uploads);
+                reply_headers(&mut stream, 200, "OK", b"", false, &[("ETag", &part_etag)]);
+                return Ok(());
+            }
+            let existing = server.objects.lock().unwrap().get(&key).cloned();
+            let current = existing.as_ref().map(|bytes| etag(bytes));
+            let mismatch = headers
+                .get("if-match")
+                .is_some_and(|wanted| Some(wanted) != current.as_ref());
+            let create_only = headers.get("if-none-match").is_some_and(|v| v == "*");
+            if mismatch || (create_only && existing.is_some()) {
+                reply(&mut stream, 412, "Precondition Failed", b"", false);
+            } else {
+                let new_etag = etag(&body);
+                server.objects.lock().unwrap().insert(key, body);
+                reply_headers(&mut stream, 200, "OK", b"", false, &[("ETag", &new_etag)]);
+            }
         }
         "GET" | "HEAD" => {
             if key == "boom" {
@@ -181,12 +341,18 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
             } else if key == "denied" {
                 reply(&mut stream, 403, "Forbidden", b"", is_head);
             } else if let Some(data) = server.objects.lock().unwrap().get(&key).cloned() {
-                reply(&mut stream, 200, "OK", &data, is_head);
+                let tag = etag(&data);
+                reply_headers(&mut stream, 200, "OK", &data, is_head, &[("ETag", &tag)]);
             } else {
                 reply(&mut stream, 404, "Not Found", b"", is_head);
             }
         }
         "DELETE" => {
+            if let Some(upload_id) = query_value(query, "uploadId") {
+                server.uploads.lock().unwrap().remove(&upload_id);
+                reply(&mut stream, 204, "No Content", b"", false);
+                return Ok(());
+            }
             server.objects.lock().unwrap().remove(&key);
             reply(&mut stream, 204, "No Content", b"", false);
         }
@@ -532,4 +698,192 @@ fn keys_are_validated_consistently_with_the_memory_store() {
             Err(StoreError::Permanent(_))
         ));
     }
+}
+
+#[test]
+fn conditional_put_uses_etag_preconditions_and_reports_conflict() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    s.put_bytes_versioned("team/meta", b"one", None, &ctx())
+        .unwrap();
+    assert_eq!(
+        s.put_bytes_versioned("team/meta", b"two", None, &ctx())
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    let first = s
+        .get_bytes_versioned("team/meta", 100, &ctx())
+        .unwrap()
+        .expect("object");
+    assert_eq!(first.bytes, b"one");
+    assert!(!first.version.is_empty());
+    assert_eq!(
+        s.get_bytes_versioned("team/missing", 100, &ctx()).unwrap(),
+        None
+    );
+    assert_eq!(
+        s.put_bytes_versioned("team/meta", b"bad", Some("\"stale\""), &ctx())
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    s.put_bytes_versioned("team/meta", b"two", Some(&first.version), &ctx())
+        .unwrap();
+    let second = s
+        .get_bytes_versioned("team/meta", 100, &ctx())
+        .unwrap()
+        .expect("object");
+    assert_eq!(second.bytes, b"two");
+    assert_ne!(first.version, second.version);
+    assert_eq!(
+        s.put_bytes_versioned("team/meta", b"stale", Some(&first.version), &ctx())
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    assert_eq!(
+        s.put_bytes_versioned("team/absent", b"x", Some(&second.version), &ctx())
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+
+    let requests = server.requests.lock().unwrap();
+    let puts: Vec<(Option<String>, Option<String>)> = requests
+        .iter()
+        .filter(|(method, _, _)| method == "PUT")
+        .map(|(_, _, headers)| {
+            (
+                headers.get("if-none-match").cloned(),
+                headers.get("if-match").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        puts,
+        vec![
+            (Some("*".to_string()), None),
+            (Some("*".to_string()), None),
+            (None, Some("\"stale\"".to_string())),
+            (None, Some(first.version.clone())),
+            (None, Some(first.version.clone())),
+            (None, Some(second.version.clone())),
+        ]
+    );
+}
+
+#[test]
+fn versioned_get_rejects_missing_etag_header() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            read_one_request(&mut stream);
+            reply(&mut stream, 200, "OK", b"payload", false);
+        }
+    });
+    let s = store_with_endpoint(&format!("http://{addr}"));
+    let err = s.get_bytes_versioned("team/meta", 100, &ctx()).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Permanent(msg) if msg.contains("etag")),
+        "got {err:?}"
+    );
+}
+
+fn write_large_file(path: &std::path::Path, size: usize) -> ContentHash {
+    use std::io::Write;
+    let data = vec![b'x'; size];
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&data).unwrap();
+    file.flush().unwrap();
+    vh_platform::hash::sha256_bytes(&data).unwrap()
+}
+
+#[test]
+fn large_put_file_uses_multipart_upload_and_completes() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    let dir = scratch("multipart");
+    let src = dir.join("large");
+    let size = 8 * 1024 * 1024 + 1024;
+    let good = write_large_file(&src, size);
+    s.put_file("team/large", &src, size as u64, &good, &ctx())
+        .unwrap();
+    let stored = server.objects.lock().unwrap().get("team/large").cloned();
+    let stored = stored.expect("completed object");
+    assert_eq!(stored.len(), size);
+    assert_eq!(vh_platform::hash::sha256_bytes(&stored).unwrap(), good);
+    assert!(server.uploads.lock().unwrap().is_empty());
+
+    let requests = server.requests.lock().unwrap();
+    let methods: Vec<&str> = requests.iter().map(|(m, _, _)| m.as_str()).collect();
+    assert_eq!(methods, vec!["POST", "PUT", "PUT", "POST"]);
+    assert!(requests[0].1.contains("uploads="), "{}", requests[0].1);
+    assert!(
+        requests[1].1.contains("partNumber=1") && requests[1].1.contains("uploadId=upload-1"),
+        "{}",
+        requests[1].1
+    );
+    assert!(
+        requests[2].1.contains("partNumber=2") && requests[2].1.contains("uploadId=upload-1"),
+        "{}",
+        requests[2].1
+    );
+    assert!(
+        requests[3].1.contains("uploadId=upload-1"),
+        "{}",
+        requests[3].1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multipart_upload_retries_only_the_failed_part() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    server.fail_part_once.store(true, Ordering::SeqCst);
+    let dir = scratch("multipart-retry");
+    let src = dir.join("large");
+    let size = 8 * 1024 * 1024 + 1024;
+    let good = write_large_file(&src, size);
+    s.put_file("team/large", &src, size as u64, &good, &ctx())
+        .unwrap();
+    assert_eq!(
+        vh_platform::hash::sha256_bytes(server.objects.lock().unwrap().get("team/large").unwrap())
+            .unwrap(),
+        good
+    );
+    let requests = server.requests.lock().unwrap();
+    let count = |method: &str, needle: &str| {
+        requests
+            .iter()
+            .filter(|(m, target, _)| m == method && target.contains(needle))
+            .count()
+    };
+    assert_eq!(count("POST", "uploads="), 1);
+    assert_eq!(count("PUT", "partNumber=1"), 1);
+    assert_eq!(count("PUT", "partNumber=2"), 2);
+    assert_eq!(count("POST", "uploadId=upload-1"), 1);
+    assert_eq!(count("DELETE", "uploadId="), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multipart_upload_aborts_on_part_failure() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    server.deny_part_always.store(true, Ordering::SeqCst);
+    let dir = scratch("multipart-abort");
+    let src = dir.join("large");
+    let size = 8 * 1024 * 1024 + 1024;
+    let good = write_large_file(&src, size);
+    assert_eq!(
+        s.put_file("team/large", &src, size as u64, &good, &ctx())
+            .unwrap_err(),
+        StoreError::Permanent("S3 status 403".into())
+    );
+    assert!(server.uploads.lock().unwrap().is_empty());
+    assert!(!server.objects.lock().unwrap().contains_key("team/large"));
+    let requests = server.requests.lock().unwrap();
+    let last = requests.last().expect("requests");
+    assert_eq!(last.0, "DELETE");
+    assert!(last.1.contains("uploadId=upload-1"), "{}", last.1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

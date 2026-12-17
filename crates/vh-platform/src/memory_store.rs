@@ -2,11 +2,12 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use vh_domain::content::ContentHash;
 use vh_domain::ctx::Ctx;
-use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError};
+use vh_domain::ports::{Expect, ListedObject, ObjectMeta, ObjectStore, StoreError, VersionedBytes};
 use vh_domain::time::Clock;
 
 use crate::clock::SystemClock;
@@ -17,10 +18,12 @@ use crate::object_key::validate_key;
 struct Stored {
     bytes: Vec<u8>,
     last_modified: vh_domain::time::Timestamp,
+    version: String,
 }
 
 pub struct MemoryObjectStore {
     objects: Mutex<BTreeMap<String, Stored>>,
+    next_version: AtomicU64,
     clock: Box<dyn Clock + Send + Sync>,
 }
 
@@ -34,12 +37,28 @@ impl MemoryObjectStore {
     pub fn new(clock: Box<dyn Clock + Send + Sync>) -> Self {
         Self {
             objects: Mutex::new(BTreeMap::new()),
+            next_version: AtomicU64::new(1),
             clock,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Stored>> {
         self.objects.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert(&self, key: &str, bytes: Vec<u8>) {
+        let version = self
+            .next_version
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
+        self.lock().insert(
+            key.to_owned(),
+            Stored {
+                bytes,
+                last_modified: self.clock.now(),
+                version,
+            },
+        );
     }
 }
 
@@ -51,14 +70,7 @@ impl ObjectStore for MemoryObjectStore {
     fn put_bytes(&self, key: &str, bytes: &[u8], ctx: &Ctx) -> Result<(), StoreError> {
         checked(ctx)?;
         validate_key(key)?;
-        let now = self.clock.now();
-        self.lock().insert(
-            key.to_owned(),
-            Stored {
-                bytes: bytes.to_vec(),
-                last_modified: now,
-            },
-        );
+        self.insert(key, bytes.to_vec());
         Ok(())
     }
 
@@ -94,14 +106,7 @@ impl ObjectStore for MemoryObjectStore {
                 "file content changed before upload".into(),
             ));
         }
-        let now = self.clock.now();
-        self.lock().insert(
-            key.to_owned(),
-            Stored {
-                bytes,
-                last_modified: now,
-            },
-        );
+        self.insert(key, bytes);
         Ok(())
     }
 
@@ -111,15 +116,63 @@ impl ObjectStore for MemoryObjectStore {
         max_bytes: usize,
         ctx: &Ctx,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .get_bytes_versioned(key, max_bytes, ctx)?
+            .map(|v| v.bytes))
+    }
+
+    fn get_bytes_versioned(
+        &self,
+        key: &str,
+        max_bytes: usize,
+        ctx: &Ctx,
+    ) -> Result<Option<VersionedBytes>, StoreError> {
         checked(ctx)?;
         validate_key(key)?;
-        let Some(stored) = self.lock().get(key).map(|s| s.bytes.clone()) else {
+        let Some((bytes, version)) = self
+            .lock()
+            .get(key)
+            .map(|s| (s.bytes.clone(), s.version.clone()))
+        else {
             return Ok(None);
         };
-        if stored.len() > max_bytes {
+        if bytes.len() > max_bytes {
             return Err(StoreError::Invalid("object exceeds byte cap".into()));
         }
-        Ok(Some(stored))
+        Ok(Some(VersionedBytes { bytes, version }))
+    }
+
+    fn put_bytes_versioned(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        expected: Option<&str>,
+        ctx: &Ctx,
+    ) -> Result<(), StoreError> {
+        checked(ctx)?;
+        validate_key(key)?;
+        let mut guard = self.lock();
+        let matches = match (guard.get(key), expected) {
+            (None, None) => true,
+            (Some(stored), Some(version)) => stored.version == version,
+            _ => false,
+        };
+        if !matches {
+            return Err(StoreError::Conflict);
+        }
+        let version = self
+            .next_version
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
+        guard.insert(
+            key.to_owned(),
+            Stored {
+                bytes: bytes.to_vec(),
+                last_modified: self.clock.now(),
+                version,
+            },
+        );
+        Ok(())
     }
 
     fn get_to_file(

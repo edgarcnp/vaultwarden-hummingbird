@@ -1,7 +1,6 @@
 //! State-sync engine: manifest/tombstone protocol over an ObjectStore.
 use std::collections::BTreeSet;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 
 use vh_domain::config::{S3Settings, Settings};
 use vh_domain::content::ContentHash;
@@ -14,6 +13,7 @@ use vh_platform::fs::{self, EntryKind};
 
 use crate::identity::sidecar_identity;
 use crate::scan::{MAX_OBJECT_BYTES, ScanError, scan_local};
+use crate::sync_paths::{destination, prepare_parent};
 use crate::sync_sidecars::SyncSidecars;
 
 const META_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -63,37 +63,14 @@ pub struct SyncEngine<'a> {
     sidecar_id: String,
 }
 
-struct Destination {
-    root: PathBuf,
-    parents: Vec<String>,
-    final_name: String,
-    mode: u32,
+struct StoredManifest {
+    manifest: SyncManifest,
+    version: String,
 }
 
-fn destination(layout: &Layout, path: &RelativePath) -> Result<Destination, String> {
-    let parts: Vec<&str> = path.components().collect();
-    let (root, rest, mode) = match parts.as_slice() {
-        ["vault", rest @ ..] if !rest.is_empty() => {
-            (layout.data_root().to_path_buf(), rest.to_vec(), 0o770)
-        }
-        ["node", "state"] => (layout.node_dir(), vec!["tailscaled.state"], 0o700),
-        ["node", "certs", rest @ ..] if !rest.is_empty() => {
-            let mut components = Vec::with_capacity(rest.len() + 1);
-            components.push("certs");
-            components.extend_from_slice(rest);
-            (layout.node_dir(), components, 0o700)
-        }
-        _ => return Err(format!("manifest path not mapped: {path}")),
-    };
-    let Some((last, parents)) = rest.split_last() else {
-        return Err(format!("manifest path not mapped: {path}"));
-    };
-    Ok(Destination {
-        root,
-        parents: parents.iter().map(|s| (*s).to_owned()).collect(),
-        final_name: (*last).to_owned(),
-        mode,
-    })
+struct StoredTombstones {
+    tombstones: Tombstones,
+    version: Option<String>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -131,31 +108,41 @@ impl<'a> SyncEngine<'a> {
         sidecars.save(layout, id, &ctx)
     }
 
-    fn read_manifest(&self, ctx: &Ctx) -> Result<Option<SyncManifest>, OpError> {
-        let Some(bytes) = self
-            .store
-            .get_bytes(&self.key("manifest"), META_MAX_BYTES, ctx)?
+    fn read_manifest(&self, ctx: &Ctx) -> Result<Option<StoredManifest>, OpError> {
+        let Some(object) =
+            self.store
+                .get_bytes_versioned(&self.key("manifest"), META_MAX_BYTES, ctx)?
         else {
             return Ok(None);
         };
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(&object.bytes)
             .map_err(|_| OpError::Failed("manifest is not UTF-8".into()))?;
         let manifest = SyncManifest::decode(text, META_MAX_BYTES)
             .map_err(|e| OpError::Failed(format!("invalid manifest: {e}")))?;
-        Ok(Some(manifest))
+        Ok(Some(StoredManifest {
+            manifest,
+            version: object.version,
+        }))
     }
 
-    fn read_tombstones(&self, ctx: &Ctx) -> Result<Tombstones, OpError> {
-        let Some(bytes) = self
-            .store
-            .get_bytes(&self.key("tombstones"), META_MAX_BYTES, ctx)?
+    fn read_tombstones(&self, ctx: &Ctx) -> Result<StoredTombstones, OpError> {
+        let Some(object) =
+            self.store
+                .get_bytes_versioned(&self.key("tombstones"), META_MAX_BYTES, ctx)?
         else {
-            return Ok(Tombstones::default());
+            return Ok(StoredTombstones {
+                tombstones: Tombstones::default(),
+                version: None,
+            });
         };
-        let text = std::str::from_utf8(&bytes)
+        let text = std::str::from_utf8(&object.bytes)
             .map_err(|_| OpError::Failed("tombstones are not UTF-8".into()))?;
-        Tombstones::decode(text, META_MAX_BYTES)
-            .map_err(|e| OpError::Failed(format!("invalid tombstones: {e}")))
+        let tombstones = Tombstones::decode(text, META_MAX_BYTES)
+            .map_err(|e| OpError::Failed(format!("invalid tombstones: {e}")))?;
+        Ok(StoredTombstones {
+            tombstones,
+            version: Some(object.version),
+        })
     }
 
     fn list_objects(&self, ctx: &Ctx) -> Result<BTreeSet<ContentHash>, OpError> {
@@ -195,8 +182,8 @@ impl<'a> SyncEngine<'a> {
 
         let input = PushInput {
             local,
-            remote_manifest,
-            remote_tombstones: remote_tombstones.clone(),
+            remote_manifest: remote_manifest.as_ref().map(|m| m.manifest.clone()),
+            remote_tombstones: remote_tombstones.tombstones.clone(),
             remote_objects,
             missing: sidecars.missing.clone(),
             incomplete: sidecars.incomplete.iter().cloned().collect(),
@@ -249,20 +236,41 @@ impl<'a> SyncEngine<'a> {
         if ctx.check().is_err() {
             return Err(OpError::Aborted);
         }
-        let tombstones_changed = plan.tombstones != remote_tombstones;
-        if tombstones_changed {
-            self.store.put_bytes(
-                &self.key("tombstones"),
-                plan.tombstones.encode().as_bytes(),
-                ctx,
-            )?;
-        }
-        if plan.manifest_changed {
-            self.store.put_bytes(
+        let tombstones_changed = plan.tombstones != remote_tombstones.tombstones;
+        let manifest_mutated = plan.manifest_changed
+            || (remote_manifest.is_some() && (tombstones_changed || !plan.gc_objects.is_empty()));
+        if manifest_mutated {
+            let expected = remote_manifest.as_ref().map(|m| m.version.as_str());
+            match self.store.put_bytes_versioned(
                 &self.key("manifest"),
                 plan.manifest.encode().as_bytes(),
+                expected,
                 ctx,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(StoreError::Conflict) => {
+                    return Ok(SyncOutcome::Refused(
+                        "remote manifest changed concurrently; retry state sync".into(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if tombstones_changed {
+            match self.store.put_bytes_versioned(
+                &self.key("tombstones"),
+                plan.tombstones.encode().as_bytes(),
+                remote_tombstones.version.as_deref(),
+                ctx,
+            ) {
+                Ok(()) => {}
+                Err(StoreError::Conflict) => {
+                    return Ok(SyncOutcome::Refused(
+                        "remote tombstones changed concurrently; retry state sync".into(),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         let mut sidecar_dirty = false;
@@ -322,10 +330,11 @@ impl<'a> SyncEngine<'a> {
         if ctx.check().is_err() {
             return Err(OpError::Aborted);
         }
-        let Some(manifest) = self.read_manifest(ctx)? else {
+        let Some(stored_manifest) = self.read_manifest(ctx)? else {
             return Ok(SyncOutcome::Refused("remote manifest is missing".into()));
         };
-        let tombstones = self.read_tombstones(ctx)?;
+        let manifest = stored_manifest.manifest;
+        let tombstones = self.read_tombstones(ctx)?.tombstones;
         let mut sidecars =
             SyncSidecars::load(&self.layout, &self.sidecar_id).map_err(OpError::Failed)?;
         let result = self.restore_entries(scope, &manifest, &tombstones, ctx, &mut sidecars);
@@ -451,12 +460,6 @@ impl<'a> SyncEngine<'a> {
             incomplete: failures,
         })
     }
-}
-
-fn prepare_parent(dest: &Destination) -> Result<std::os::fd::OwnedFd, String> {
-    fs::ensure_root_dir(&dest.root, dest.mode).map_err(|e| e.to_string())?;
-    let parents: Vec<&str> = dest.parents.iter().map(String::as_str).collect();
-    fs::open_dir_beneath(&dest.root, &parents, dest.mode).map_err(|e| e.to_string())
 }
 
 fn scope_matches(scope: RestoreScope, layout: &Layout, path: &RelativePath) -> bool {

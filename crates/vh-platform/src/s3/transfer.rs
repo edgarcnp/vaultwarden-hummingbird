@@ -11,6 +11,7 @@ use vh_domain::content::ContentHash;
 use vh_domain::ctx::Ctx;
 use vh_domain::ports::{Expect, StoreError};
 
+use super::multipart::MULTIPART_THRESHOLD;
 use super::{S3Store, check_status, map_ureq, status_error, validate_key, with_budget};
 
 struct TempGuard(PathBuf);
@@ -81,21 +82,25 @@ impl S3Store {
             return Err(StoreError::Local("upload hash changed".into()));
         }
         let hash_text = sha256.as_str();
-        let result = self.with_retry(ctx, || {
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| StoreError::Local(format!("cannot seek upload: {e}")))?;
-            let signed = self.sign("PUT", Some(key), &[], hash_text, ctx)?;
-            let response = with_budget(self.agent.put(&signed.url), ctx)
-                .header("Authorization", signed.auth.as_str())
-                .header("x-amz-date", signed.amz_date.as_str())
-                .header("x-amz-content-sha256", hash_text)
-                .send(&file)
-                .map_err(map_ureq)?;
-            if ctx.check().is_err() {
-                return Err(StoreError::Aborted);
-            }
-            check_status(&response)
-        });
+        let result = if size > MULTIPART_THRESHOLD {
+            self.upload_multipart(key, &mut file, size, ctx)
+        } else {
+            self.with_retry(ctx, || {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| StoreError::Local(format!("cannot seek upload: {e}")))?;
+                let signed = self.sign("PUT", Some(key), &[], hash_text, ctx)?;
+                let response = with_budget(self.agent.put(&signed.url), ctx)
+                    .header("Authorization", signed.auth.as_str())
+                    .header("x-amz-date", signed.amz_date.as_str())
+                    .header("x-amz-content-sha256", hash_text)
+                    .send(&file)
+                    .map_err(map_ureq)?;
+                if ctx.check().is_err() {
+                    return Err(StoreError::Aborted);
+                }
+                check_status(&response)
+            })
+        };
         match result {
             Ok(()) => {
                 let after = file

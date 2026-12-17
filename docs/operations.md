@@ -105,11 +105,14 @@ Set container stop grace to at least 180 s to allow the bounded shutdown.
 - **`tailscale serve status` verification fails.** Check that
   `VH_VAULT_PORT` is free and `tailscale serve` can map HTTPS 443. For a
   service-based setup set `VH_TAILSCALE_SERVICE=svc:<name>`.
-- **Backups refused.** The log names the lineage guard. Set
-  `VH_BACKUP_ADOPT=true` for one boot only when intentionally adopting the
-  bucket's newest generation, then remove it. Check bucket/prefix identity.
+- **Backups refused.** The log names the lineage guard or a concurrent
+  manifest change. For the lineage guard, set `VH_BACKUP_ADOPT=true` for one
+  boot only when intentionally adopting the bucket's newest generation, then
+  remove it. For a concurrent manifest conflict, stop any second instance
+  sharing the prefix and let the next tick retry. Check bucket/prefix identity.
 - **S3 listing/config errors.** Verify the bucket exists, credentials allow
-  GET/PUT/HEAD/DELETE/ListObjectsV2, `VH_S3_PATH_STYLE` matches the provider,
+  GET/PUT/HEAD/DELETE/ListObjectsV2/AbortMultipartUpload, the endpoint returns
+  ETags and supports conditional PUT, `VH_S3_PATH_STYLE` matches the provider,
   and the endpoint is an origin without path/query.
 
 ## Ephemeral hosts
@@ -117,4 +120,5 @@ Set container stop grace to at least 180 s to allow the bounded shutdown.
 Ephemeral or redeployed hosts need S3 state sync to restore the Tailscale
 identity and vault files, plus `VH_BACKUP_ENABLED=true` for database dumps.
 Set `VH_BACKUP_RESTORE=true` to restore an empty database at boot. Use a
-unique bucket/prefix per live instance; there is no multi-writer fencing.
+unique bucket/prefix per live instance; conditional metadata writes reject
+stale manifest replacements, but there is no multi-writer merge or lease.

@@ -6,6 +6,43 @@ pub struct ListPage {
     pub next_token: Option<String>,
 }
 
+pub fn parse_upload_id(xml: &str) -> Result<String, String> {
+    let raw = extract_tag(xml, "UploadId")
+        .ok_or_else(|| "initiate multipart upload response missing UploadId".to_string())?;
+    let id = xml_unescape(&raw);
+    if id.is_empty() || id.len() > 1024 || id.chars().any(char::is_control) {
+        return Err("invalid multipart upload id".into());
+    }
+    Ok(id)
+}
+
+pub fn complete_body(parts: &[(u32, String)]) -> Result<String, String> {
+    if parts.is_empty() {
+        return Err("multipart upload has no parts".into());
+    }
+    let mut out = String::from("<CompleteMultipartUpload>");
+    for (number, etag) in parts {
+        if *number == 0 || etag.is_empty() || etag.chars().any(char::is_control) {
+            return Err("invalid multipart part".into());
+        }
+        out.push_str(&format!(
+            "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
+            xml_escape(etag)
+        ));
+    }
+    out.push_str("</CompleteMultipartUpload>");
+    Ok(out)
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 pub fn parse_list(xml: &str) -> Result<ListPage, String> {
     let mut objects = Vec::new();
     let mut rest = xml;
@@ -95,6 +132,35 @@ fn xml_unescape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_upload_id_and_completion_body_are_validated() {
+        assert_eq!(
+            parse_upload_id(
+                "<InitiateMultipartUploadResult><UploadId>abc&amp;123</UploadId></InitiateMultipartUploadResult>"
+            )
+            .unwrap(),
+            "abc&123"
+        );
+        for bad in [
+            "<InitiateMultipartUploadResult></InitiateMultipartUploadResult>",
+            "<UploadId></UploadId>",
+            "<UploadId>bad\nid</UploadId>",
+        ] {
+            assert!(parse_upload_id(bad).is_err(), "accepted {bad:?}");
+        }
+
+        let parts = vec![(1, "\"one\"".to_string()), (2, "a&b".to_string())];
+        let body = complete_body(&parts).unwrap();
+        assert_eq!(
+            body,
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;one&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>a&amp;b</ETag></Part></CompleteMultipartUpload>"
+        );
+        assert!(complete_body(&[]).is_err());
+        assert!(complete_body(&[(0, "\"x\"".to_string())]).is_err());
+        assert!(complete_body(&[(1, String::new())]).is_err());
+        assert!(complete_body(&[(1, "bad\netag".to_string())]).is_err());
+    }
 
     #[test]
     fn truncated_listing_requires_a_non_empty_token() {
