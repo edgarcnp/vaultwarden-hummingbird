@@ -43,6 +43,7 @@ struct FakeS3 {
     next_upload: AtomicUsize,
     fail_part_once: AtomicBool,
     fail_initiate_once: AtomicBool,
+    fail_put_after_commit_once: AtomicBool,
     deny_part_always: AtomicBool,
     requests: Mutex<RequestLog>,
     auth_errors: Mutex<Vec<String>>,
@@ -59,6 +60,7 @@ impl FakeS3 {
             next_upload: AtomicUsize::new(1),
             fail_part_once: AtomicBool::new(false),
             fail_initiate_once: AtomicBool::new(false),
+            fail_put_after_commit_once: AtomicBool::new(false),
             deny_part_always: AtomicBool::new(false),
             requests: Mutex::new(Vec::new()),
             auth_errors: Mutex::new(Vec::new()),
@@ -490,7 +492,14 @@ fn handle(mut stream: TcpStream, server: &FakeS3) -> std::io::Result<()> {
             } else {
                 let new_etag = etag(&body);
                 server.objects.lock().unwrap().insert(key, body);
-                reply_headers(&mut stream, 200, "OK", b"", false, &[("ETag", &new_etag)]);
+                if server
+                    .fail_put_after_commit_once
+                    .swap(false, Ordering::SeqCst)
+                {
+                    reply(&mut stream, 500, "Internal Server Error", b"", false);
+                } else {
+                    reply_headers(&mut stream, 200, "OK", b"", false, &[("ETag", &new_etag)]);
+                }
             }
         }
         "GET" | "HEAD" => {
@@ -940,6 +949,70 @@ fn conditional_put_uses_etag_preconditions_and_reports_conflict() {
             (None, Some(first.version.clone())),
             (None, Some(second.version.clone())),
         ]
+    );
+}
+
+#[test]
+fn conditional_create_reconciles_commit_then_transient_failure() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    server
+        .fail_put_after_commit_once
+        .store(true, Ordering::SeqCst);
+    s.put_bytes_versioned("team/meta", b"created", None, &ctx())
+        .unwrap();
+    assert_eq!(
+        server
+            .objects
+            .lock()
+            .unwrap()
+            .get("team/meta")
+            .map(Vec::as_slice),
+        Some(b"created".as_slice())
+    );
+    let puts = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _, _)| method == "PUT")
+        .count();
+    assert_eq!(puts, 2, "ambiguous create should be retried once");
+}
+
+#[test]
+fn conditional_replace_reconciles_commit_then_transient_failure() {
+    let server = FakeS3::start();
+    let s = store(&server);
+    s.put_bytes("team/meta", b"old", &ctx()).unwrap();
+    let first = s
+        .get_bytes_versioned("team/meta", 100, &ctx())
+        .unwrap()
+        .expect("seeded object");
+    server
+        .fail_put_after_commit_once
+        .store(true, Ordering::SeqCst);
+    s.put_bytes_versioned("team/meta", b"new", Some(&first.version), &ctx())
+        .unwrap();
+    assert_eq!(
+        server
+            .objects
+            .lock()
+            .unwrap()
+            .get("team/meta")
+            .map(Vec::as_slice),
+        Some(b"new".as_slice())
+    );
+    let puts = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _, _)| method == "PUT")
+        .count();
+    assert_eq!(
+        puts, 3,
+        "seeded put plus initial and retried conditional replace"
     );
 }
 

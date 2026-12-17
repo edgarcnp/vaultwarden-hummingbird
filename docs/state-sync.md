@@ -88,8 +88,11 @@ tombstones, and object listing, and plans the change:
   pages/objects/bytes and transient retries are bounded within the operation
   deadline.
 - Manifest and tombstone writes require ETag returns and conditional PUT
-  (`If-Match`/`If-None-Match`). A memory object store is used by tests; the
-  S3 adapter enforces the same key validation and verifies uploaded bytes.
+  (`If-Match`/`If-None-Match`). If a conditional PUT conflicts, the S3 adapter
+  reads the remote bytes with the intended size cap and treats the write as
+  committed when they already match; otherwise it reports the conflict. A
+  memory object store is used by tests; the S3 adapter enforces the same key
+  validation and verifies uploaded bytes.
 - The single-writer assumption remains: one supervisor owns a bucket/prefix.
   Conditional metadata writes reject stale manifest/tombstone/backup manifest
   replacements, but there is no lease or multi-writer merge, and concurrent

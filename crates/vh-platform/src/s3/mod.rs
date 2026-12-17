@@ -288,9 +288,19 @@ impl ObjectStore for S3Store {
         let condition = expected
             .map(|version| ("If-Match", version))
             .unwrap_or(("If-None-Match", "*"));
-        self.with_retry(ctx, || {
+        let result = self.with_retry(ctx, || {
             self.put_bytes_inner(key, bytes, &payload_hash, Some(condition), ctx)
-        })
+        });
+        match result {
+            // A retry after an ambiguous timeout can conflict with our own
+            // committed write. Reconcile against the capped remote object.
+            Err(StoreError::Conflict) => match self.get_bytes(key, bytes.len(), ctx) {
+                Ok(Some(remote)) if remote == bytes => Ok(()),
+                Err(StoreError::Aborted) => Err(StoreError::Aborted),
+                _ => Err(StoreError::Conflict),
+            },
+            other => other,
+        }
     }
 
     fn put_file(
