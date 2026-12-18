@@ -148,6 +148,7 @@ Old keys and files are not read. Map:
 - move the env file to `/state/control/env`, remove quotes and expansion,
   and prefix every Vaultwarden key with `VAULTWARDEN_`.
 
-Use a fresh S3 bucket or prefix for the new formats; old manifests, objects,
-sidecars, and download names are not read. See
-[clean-slate.md](clean-slate.md) for the full migration checklist.
+Use a fresh S3 bucket or prefix for the new formats, or convert an existing
+bucket offline; old manifests, objects, sidecars, and download names are not
+read. See [MIGRATION.md](../MIGRATION.md) for all cutover options and
+[clean-slate.md](clean-slate.md) for the bucket and local formats.

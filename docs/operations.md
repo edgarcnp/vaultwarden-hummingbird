@@ -78,8 +78,8 @@ and boot exits 1.
 
 The clean-slate supervisor is a **new bucket format**. A legacy supervisor
 image and the clean-slate image do not share env keys, layout paths, manifests,
-sidecars, or dump names. Plan a one-way cutover to a fresh bucket/prefix as
-described in [clean-slate.md](clean-slate.md).
+sidecars, or dump names. Plan a one-way cutover to a fresh or converted
+bucket/prefix as described in [MIGRATION.md](../MIGRATION.md).
 
 ## Rolling back
 

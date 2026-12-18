@@ -157,6 +157,7 @@ More cases: [troubleshooting](docs/operations.md#troubleshooting).
 | [State sync](docs/state-sync.md) | S3 layout, restore, tombstones, garbage collection |
 | [Backups](docs/backup.md) | SQLite dumps, manifests, restore, retention |
 | [Operations](docs/operations.md) | Deploy, upgrade, rollback, troubleshooting |
+| [Migration from V1](MIGRATION.md) | V1 to V2 cutover options, bucket conversion, verification, rollback |
 | [Development](docs/development.md) | Build, test, source map, house rules |
 | [Releasing](docs/releasing.md) | Tags, workflows, release notes, image retention |
 | [Clean-slate supervisor](docs/clean-slate.md) | Full migration details and known gaps |
