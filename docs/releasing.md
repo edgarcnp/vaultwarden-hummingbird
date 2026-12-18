@@ -76,7 +76,12 @@ scripts/smoke-image.sh ghcr.io/edgarcnp/vaultwarden-hummingbird:<version>
 # or verify provenance/SBOM attestations per the publish workflow:
 gh attestation verify oci://ghcr.io/edgarcnp/vaultwarden-hummingbird:<version> \
   -R edgarcnp/vaultwarden-hummingbird
+# confirm the release page and its generated notes:
+gh release view "v<version>" -R edgarcnp/vaultwarden-hummingbird
 ```
+
+The release page should show the expected `## Highlights` (if a highlights
+file was committed) and `## What Changed` sections.
 
 ## Rolling back
 

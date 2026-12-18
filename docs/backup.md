@@ -71,8 +71,10 @@ database at boot:
 `VH_BACKUP_ADOPT=true` is a one-boot remedy for adopting the bucket's newest
 generation when moving a volume or switching to an existing new-format
 bucket. Remove it after that boot. Backup manifest writes require an S3
-endpoint that returns ETags and supports conditional PUT; a conflict is
-reported as refused and the next tick retries.
+endpoint that returns ETags and supports conditional PUT. If a conflict
+follows an ambiguous retry and the remote manifest already contains the
+planned payload, the write counts as committed; a genuine concurrent change
+is reported as refused and the next tick retries.
 
 ## Lineage guard
 

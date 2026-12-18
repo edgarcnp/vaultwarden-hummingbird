@@ -308,7 +308,10 @@ once; run `/entrypoint --healthcheck` (for example
 - The bucket/prefix has a single writer and is trusted storage. Manifest,
   tombstones, and backup manifest updates use conditional PUT
   (`If-Match`/`If-None-Match`) against the last-read ETag and fail closed on a
-  concurrent change before sidecars or garbage collection are updated.
+  concurrent change before sidecars or garbage collection are updated. A
+  conflict after an ambiguous retry is reconciled by reading the remote
+  object with the intended size cap and treating matching bytes as committed;
+  genuinely different remote bytes still fail closed.
   There is no lease or multi-writer merge: two live supervisors sharing a
   bucket and prefix still race on immutable object uploads and deletes. S3
   uploads above 8 MiB use multipart uploads with single-attempt initiation,
@@ -329,7 +332,9 @@ once; run `/entrypoint --healthcheck` (for example
   pinning. Backups are taken from a read-only connection with `VACUUM INTO`
   and a progress handler that interrupts cancelled/timed-out work.
 - Automated tests cover domain planning/codecs, platform adapters, engines,
-  config, gate, fake-host supervisor boot, and CLI healthcheck/argument
-  behavior. A full container boot with real tailscaled/Vaultwarden, live S3,
-  and a real cross-mount container test are not verified by tests in this
-  environment.
+  config, gate, fake-host supervisor boot, shutdown persistence coordination,
+  and CLI healthcheck/argument behavior. S3 integration tests verify loopback
+  TLS custom-CA acceptance and certificate refusal, SigV4 signatures, and
+  conditional-write reconciliation. A full container boot with real
+  tailscaled/Vaultwarden, live provider S3 interoperability, and a real
+  cross-mount container test are not verified by tests in this environment.
