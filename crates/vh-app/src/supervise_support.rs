@@ -60,7 +60,7 @@ impl Drop for TempFile {
 pub enum StagedKey {
     Ready(TempFile),
     Absent,
-    Failed(String),
+    Failed,
 }
 
 pub fn stage_path(layout: &Layout, prefix: &str) -> Result<PathBuf, String> {
@@ -76,11 +76,18 @@ pub fn stage_authkey(settings: &Settings) -> StagedKey {
     };
     let path = match stage_path(settings.layout(), "ts-authkey") {
         Ok(path) => path,
-        Err(e) => return StagedKey::Failed(e),
+        Err(e) => {
+            log(&format!("cannot stage auth key: {e}"));
+            return StagedKey::Failed;
+        }
     };
     match fs::write_atomic(&path, key.as_bytes(), 0o600) {
         Ok(()) => StagedKey::Ready(TempFile::new(path)),
-        Err(e) => StagedKey::Failed(e.to_string()),
+        Err(e) => {
+            // Only the I/O error is logged, never the staged key bytes.
+            log(&format!("cannot stage auth key: {e}"));
+            StagedKey::Failed
+        }
     }
 }
 

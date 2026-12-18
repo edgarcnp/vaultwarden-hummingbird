@@ -221,8 +221,7 @@ impl Supervisor {
         let key_path = match &key_guard {
             StagedKey::Ready(temp) => Some(temp.path()),
             StagedKey::Absent => None,
-            StagedKey::Failed(msg) => {
-                log(&format!("cannot stage auth key: {msg}"));
+            StagedKey::Failed => {
                 return Err(self.abort_boot(&tailscaled, 1));
             }
         };
