@@ -156,6 +156,9 @@ pub fn resolve(
         }
     }
 
+    let landlock_abi8_fallback =
+        parse_bool(&src, "VH_LANDLOCK_ABI8_FALLBACK", &mut errors).unwrap_or(false);
+
     let vault_env = match resolve_vault_env(env_pairs, file_pairs) {
         Ok(v) => v,
         Err(mut e) => {
@@ -190,6 +193,7 @@ pub fn resolve(
             db_path: layout.db_path(),
         },
         vault_env,
+        landlock_abi8_fallback,
     })
 }
 

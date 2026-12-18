@@ -55,6 +55,7 @@ when overridden by the process environment.
 | --- | --- | --- |
 | `VH_GATE_PORT` | `8080` | Public health-gate port, 1-65535. |
 | `VH_VAULT_PORT` | gate port + 1 | Loopback vault port; must differ from gate port. |
+| `VH_LANDLOCK_ABI8_FALLBACK` | `false` | Explicit ABI 8 opt-in; applies the Vaultwarden seccomp socket restriction; ABI 7 and older still fail closed. |
 | `VH_TAILSCALE_AUTHKEY` | none | Secret auth key for first join. |
 | `VH_TAILSCALE_HOSTNAME` | `vaultwarden-hummingbird` | DNS label. |
 | `VH_TAILSCALE_SERVE` | `true` | Publish the vault through `tailscale serve`. |
@@ -296,7 +297,14 @@ once; run `/entrypoint --healthcheck` (for example
   filesystem allowlist and signal/abstract-UNIX-socket scopes enforced by
   Landlock in `pre_exec`, with pathname UNIX sockets mediated by ABI 9 or
   newer; spawn fails closed when Landlock is unavailable or older than ABI 9.
-  Both children get the shared runtime paths
+  `VH_LANDLOCK_ABI8_FALLBACK=true` explicitly permits ABI 8 and adds a
+  Vaultwarden seccomp filter denying `socket(AF_UNIX, ...)`, non-stream
+  `AF_UNIX` socketpairs, and `io_uring_setup` (only Tokio's internal
+  stream socketpair is allowed); the filter stays active on ABI 9+ hosts when
+  the flag is set. Tailscaled/tailscale keep `AF_UNIX` for the
+  `/state/node` socket and therefore have weaker pathname-socket isolation
+  than on ABI 9; ABI 7 and older still fail closed. Both children get the
+  shared runtime paths
   read-only plus `/dev` read-write and their exact program file.
   Vaultwarden additionally sees only `/data` (read-write) and `/web-vault`
   (read-only); tailscaled sees only `/state/node` (read-write), and

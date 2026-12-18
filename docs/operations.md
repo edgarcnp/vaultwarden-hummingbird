@@ -56,10 +56,15 @@ legacy capability or multi-uid image: `SUPERVISOR_SINGLE_UID`,
 refuses them; process environment ignores them). A runtime that cannot grant
 capabilities (such as most PaaS products) works as long as the kernel
 exposes Landlock ABI 9 or newer and the container can write `/data` and
-`/state`.
+`/state`. Hosts exposing only ABI 8 can opt in with
+`VH_LANDLOCK_ABI8_FALLBACK=true`; this adds a Vaultwarden seccomp filter
+denying `socket(AF_UNIX, ...)`, non-stream `AF_UNIX` socketpairs, and
+`io_uring_setup`, and necessarily leaves
+tailscaled/tailscale with weaker pathname-UNIX-socket isolation than ABI 9.
 
-If Landlock is unavailable or older than ABI 9, child spawn fails closed with
-an error and boot exits 1.
+If Landlock is unavailable or older than the configured minimum (ABI 9 by
+default, ABI 8 with the fallback flag), child spawn fails closed with an error
+and boot exits 1.
 
 ## Upgrading
 

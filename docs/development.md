@@ -10,8 +10,10 @@ orchestration), and `vh-supervisor` (the `/entrypoint` binary). The legacy
 
 - Rust 1.100.1 (workspace MSRV 1.100 in root `Cargo.toml`), rustfmt, clippy.
 - Podman for building/testing the container image.
-- A Linux host with Landlock ABI 9 or newer for live integration checks of
-  child spawn.
+- A Linux host with Landlock ABI 9 or newer for full live integration checks
+  of child spawn. ABI 8 hosts can run the explicit
+  `VH_LANDLOCK_ABI8_FALLBACK=true` path; the workspace tests exercise the
+  seccomp probe on any host exposing ABI 8 or newer.
 
 ## Workspace checks
 

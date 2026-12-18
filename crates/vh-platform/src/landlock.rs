@@ -3,7 +3,8 @@
 //! The ruleset is built in the parent before fork so errors fail the spawn
 //! closed. The child only adds its own `/proc/self` rule and restricts itself
 //! in `pre_exec`, using raw syscalls without allocation. ABI 9 or newer is
-//! required so pathname UNIX sockets are mediated alongside IPC scopes.
+//! required by default so pathname UNIX sockets are mediated alongside IPC
+//! scopes; the explicit ABI 8 fallback relies on seccomp for Vaultwarden.
 
 use std::ffi::CString;
 use std::io;
@@ -31,6 +32,7 @@ const BASE_ACCESS_FS: u64 = (1 << 13) - 1;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
 const MIN_LANDLOCK_ABI: i64 = 9;
+const MIN_LANDLOCK_ABI_FALLBACK: i64 = 8;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -39,8 +41,8 @@ struct RulesetAttr {
     scoped: u64,
 }
 
-fn abi_supported(abi: i64) -> bool {
-    abi >= MIN_LANDLOCK_ABI
+fn abi_supported(abi: i64, allow_abi8: bool) -> bool {
+    abi >= MIN_LANDLOCK_ABI || (allow_abi8 && abi >= MIN_LANDLOCK_ABI_FALLBACK)
 }
 
 #[derive(Clone, Copy)]
@@ -146,11 +148,21 @@ fn abi_version() -> Result<i64, String> {
     Ok(version as i64)
 }
 
-pub(crate) fn prepare(allow: &[PathAllow]) -> Result<Ruleset, String> {
+pub(crate) fn prepare(allow: &[PathAllow], allow_abi8: bool) -> Result<Ruleset, String> {
     let abi = abi_version()?;
-    if !abi_supported(abi) {
+    if !abi_supported(abi, allow_abi8) {
+        if allow_abi8 {
+            return Err(format!(
+                "Landlock ABI {abi} is too old; ABI {MIN_LANDLOCK_ABI_FALLBACK} or newer is required when VH_LANDLOCK_ABI8_FALLBACK is enabled"
+            ));
+        }
+        let hint = if abi == MIN_LANDLOCK_ABI_FALLBACK {
+            "; set VH_LANDLOCK_ABI8_FALLBACK=true to allow ABI 8 with Vaultwarden AF_UNIX sockets blocked by seccomp"
+        } else {
+            ""
+        };
         return Err(format!(
-            "Landlock ABI {abi} is too old; ABI {MIN_LANDLOCK_ABI} or newer is required for UNIX socket isolation"
+            "Landlock ABI {abi} is too old; ABI {MIN_LANDLOCK_ABI} or newer is required for UNIX socket isolation{hint}"
         ));
     }
     let masks = Masks::for_abi(abi);
@@ -313,9 +325,13 @@ mod tests {
     }
 
     #[test]
-    fn unix_socket_mediation_requires_abi_nine() {
-        assert!(!abi_supported(8));
-        assert!(abi_supported(9));
+    fn unix_socket_mediation_requires_abi_nine_unless_fallback_is_enabled() {
+        assert!(!abi_supported(7, false));
+        assert!(!abi_supported(7, true));
+        assert!(!abi_supported(8, false));
+        assert!(abi_supported(8, true));
+        assert!(abi_supported(9, false));
+        assert!(abi_supported(9, true));
         assert_eq!(Masks::for_abi(8).handled & ACCESS_RESOLVE_UNIX, 0);
         let masks = Masks::for_abi(9);
         assert_ne!(masks.handled & ACCESS_RESOLVE_UNIX, 0);

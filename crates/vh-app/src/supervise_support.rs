@@ -275,6 +275,8 @@ mod tests {
             env: BTreeMap::new(),
             fs_allow: Vec::new(),
             stdout_path: None,
+            landlock_abi8_fallback: false,
+            deny_unix_sockets: false,
         }
     }
 

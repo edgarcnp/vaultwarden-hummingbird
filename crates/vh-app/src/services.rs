@@ -97,13 +97,15 @@ fn base_allowlist(program: &str) -> Vec<PathAllow> {
     allow
 }
 
-fn base_spec(program: &str) -> ProcessSpec {
+fn base_spec(program: &str, settings: &Settings) -> ProcessSpec {
     ProcessSpec {
         program: program.to_owned(),
         args: Vec::new(),
         env: baseline_env(),
         fs_allow: base_allowlist(program),
         stdout_path: None,
+        landlock_abi8_fallback: settings.landlock_abi8_fallback(),
+        deny_unix_sockets: false,
     }
 }
 
@@ -115,7 +117,7 @@ fn with_node_access(mut spec: ProcessSpec, settings: &Settings) -> ProcessSpec {
 
 pub fn tailscaled_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
     let layout = settings.layout();
-    let mut spec = with_node_access(base_spec(&programs.tailscaled), settings);
+    let mut spec = with_node_access(base_spec(&programs.tailscaled, settings), settings);
     let state = match settings.tailscale().state() {
         NodeStateMode::File => layout.node_state_file().to_string_lossy().into_owned(),
         NodeStateMode::Memory => "mem:".to_owned(),
@@ -137,7 +139,7 @@ pub fn tailscale_up_spec(
     programs: &Programs,
     authkey_path: Option<&Path>,
 ) -> ProcessSpec {
-    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
+    let mut spec = with_node_access(base_spec(&programs.tailscale, settings), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -159,7 +161,7 @@ pub fn tailscale_up_spec(
 
 pub fn tailscale_serve_clear_spec(settings: &Settings, programs: &Programs) -> Option<ProcessSpec> {
     let service = settings.tailscale().service()?;
-    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
+    let mut spec = with_node_access(base_spec(&programs.tailscale, settings), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -176,7 +178,7 @@ pub fn tailscale_serve_clear_spec(settings: &Settings, programs: &Programs) -> O
 }
 
 pub fn tailscale_serve_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
-    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
+    let mut spec = with_node_access(base_spec(&programs.tailscale, settings), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -198,7 +200,7 @@ pub fn tailscale_serve_status_spec(
     programs: &Programs,
     stdout_path: std::path::PathBuf,
 ) -> ProcessSpec {
-    let mut spec = with_node_access(base_spec(&programs.tailscale), settings);
+    let mut spec = with_node_access(base_spec(&programs.tailscale, settings), settings);
     let socket = settings
         .layout()
         .node_socket()
@@ -216,7 +218,8 @@ pub fn tailscale_serve_status_spec(
 }
 
 pub fn vaultwarden_spec(settings: &Settings, programs: &Programs) -> ProcessSpec {
-    let mut spec = base_spec(&programs.vaultwarden);
+    let mut spec = base_spec(&programs.vaultwarden, settings);
+    spec.deny_unix_sockets = settings.landlock_abi8_fallback();
     spec.fs_allow
         .push(PathAllow::read_write(settings.layout().data_root()));
     spec.fs_allow.push(PathAllow::read("/web-vault"));

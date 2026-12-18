@@ -73,6 +73,13 @@ pub const SCHEMA: &[KeyDef] = &[
         summary: "Public health-gate listen port.",
     },
     KeyDef {
+        name: "VH_LANDLOCK_ABI8_FALLBACK",
+        kind: Kind::Bool,
+        default: Some("false"),
+        secret: false,
+        summary: "Allow Landlock ABI 8 and apply the Vaultwarden seccomp socket restriction.",
+    },
+    KeyDef {
         name: "VH_S3_ACCESS_KEY",
         kind: Kind::Text,
         default: None,

@@ -40,12 +40,14 @@ impl ProcessHost for SystemProcessHost {
                 .map_err(|e| format!("cannot open stdout capture: {e}"))?;
             command.stdout(Stdio::from(file));
         }
-        let ruleset = crate::landlock::prepare(&spec.fs_allow)
+        let ruleset = crate::landlock::prepare(&spec.fs_allow, spec.landlock_abi8_fallback)
             .map_err(|e| format!("cannot enforce filesystem allowlist: {e}"))?;
         let ruleset_fd = ruleset.fd();
         let proc_self_access = ruleset.proc_self_access();
+        let deny_unix_sockets = spec.deny_unix_sockets;
         unsafe {
-            command.pre_exec(move || pre_exec_setup(ruleset_fd, proc_self_access));
+            command
+                .pre_exec(move || pre_exec_setup(ruleset_fd, proc_self_access, deny_unix_sockets));
         }
         let child = command
             .spawn()
@@ -74,7 +76,11 @@ impl ProcessHost for SystemProcessHost {
     }
 }
 
-fn pre_exec_setup(ruleset_fd: i32, proc_self_access: u64) -> std::io::Result<()> {
+fn pre_exec_setup(
+    ruleset_fd: i32,
+    proc_self_access: u64,
+    deny_unix_sockets: bool,
+) -> std::io::Result<()> {
     if unsafe { libc::setpgid(0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -91,7 +97,11 @@ fn pre_exec_setup(ruleset_fd: i32, proc_self_access: u64) -> std::io::Result<()>
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    unsafe { crate::landlock::restrict_in_child(ruleset_fd, proc_self_access) }
+    unsafe { crate::landlock::restrict_in_child(ruleset_fd, proc_self_access)? };
+    if deny_unix_sockets {
+        crate::seccomp::deny_unix_sockets()?;
+    }
+    Ok(())
 }
 
 impl ChildProcess for SystemChild {

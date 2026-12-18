@@ -20,7 +20,14 @@ supervisor applies a Landlock filesystem allowlist and IPC scopes to every
 child in `pre_exec`, and fails closed if Landlock ABI 9 or newer is
 unavailable. These scopes stop children from signaling processes outside
 their own domain or connecting to abstract UNIX sockets, while ABI 9 resolves
-pathname UNIX sockets through the filesystem allowlist. Each child also gets:
+pathname UNIX sockets through the filesystem allowlist. With the explicit
+`VH_LANDLOCK_ABI8_FALLBACK=true`, ABI 8 is accepted and Vaultwarden runs
+under a seccomp filter that denies `socket(AF_UNIX, ...)`, non-stream
+`AF_UNIX` socketpairs, and `io_uring_setup` (only Tokio's internal
+`SOCK_STREAM` socketpair is allowed); the filter stays active on ABI 9+
+hosts when the flag is set. Tailscaled/tailscale retain `AF_UNIX` for their
+`/state/node` LocalAPI socket, so their pathname-socket isolation is weaker
+than on ABI 9. ABI 7 and older still fail closed. Each child also gets:
 
 - read-only access to `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, its
   own program binary, `/proc/self`, and the device nodes it needs (`/dev/null`,

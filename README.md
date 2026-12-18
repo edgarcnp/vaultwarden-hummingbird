@@ -18,7 +18,9 @@ without root, a shell, or a package manager.
 
 - A [Tailscale](https://tailscale.com) account with MagicDNS and HTTPS
   certificates enabled. Both are switches in the Tailscale admin console.
-- Podman or Docker, and a Linux kernel with Landlock ABI 9 or newer.
+- Podman or Docker, and a Linux kernel with Landlock ABI 9 or newer (or ABI 8
+  with the explicit `VH_LANDLOCK_ABI8_FALLBACK=true` opt-in; see
+  [configuration](docs/configuration.md#landlock-abi-8-fallback)).
 - Persistent storage for `/data` and `/state`, or an S3-compatible bucket for
   [state sync](docs/state-sync.md) and database backups when the host wipes
   them. The run command creates two named volumes.

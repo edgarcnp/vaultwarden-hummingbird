@@ -28,6 +28,8 @@ fn spec(program: &str, args: &[&str]) -> ProcessSpec {
         env: BTreeMap::new(),
         fs_allow: base_allow(),
         stdout_path: None,
+        landlock_abi8_fallback: false,
+        deny_unix_sockets: false,
     }
 }
 
@@ -413,4 +415,153 @@ fn signaling_an_exited_child_is_a_noop() {
     child
         .signal(Signal::Term)
         .expect("signal after exit must not error or target a reused pid");
+}
+
+#[test]
+fn seccomp_probe_helper() {
+    let Ok(mode) = std::env::var("VH_SECCOMP_PROBE") else {
+        return;
+    };
+    let last_errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    match mode.as_str() {
+        "deny" => {
+            let fd = unsafe {
+                nix::libc::socket(
+                    nix::libc::AF_UNIX,
+                    nix::libc::SOCK_STREAM | nix::libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert_eq!(fd, -1, "AF_UNIX socket creation must be denied");
+            assert_eq!(last_errno(), nix::libc::EPERM);
+            let mut pair = [-1i32; 2];
+            let rc = unsafe {
+                nix::libc::socketpair(
+                    nix::libc::AF_UNIX,
+                    nix::libc::SOCK_STREAM,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            };
+            assert_eq!(
+                rc, 0,
+                "Tokio-style AF_UNIX SOCK_STREAM socketpair must be allowed"
+            );
+            unsafe {
+                nix::libc::close(pair[0]);
+                nix::libc::close(pair[1]);
+            }
+            let mut pair = [-1i32; 2];
+            let rc = unsafe {
+                nix::libc::socketpair(
+                    nix::libc::AF_UNIX,
+                    nix::libc::SOCK_STREAM | nix::libc::SOCK_CLOEXEC | nix::libc::SOCK_NONBLOCK,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            };
+            assert_eq!(
+                rc, 0,
+                "flagged AF_UNIX SOCK_STREAM socketpair must be allowed"
+            );
+            unsafe {
+                nix::libc::close(pair[0]);
+                nix::libc::close(pair[1]);
+            }
+            let fd = unsafe {
+                nix::libc::socket(
+                    nix::libc::AF_INET,
+                    nix::libc::SOCK_STREAM | nix::libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(fd >= 0, "non-AF_UNIX socket creation must stay allowed");
+            unsafe { nix::libc::close(fd) };
+            for kind in [nix::libc::SOCK_DGRAM, nix::libc::SOCK_SEQPACKET] {
+                let mut pair = [-1i32; 2];
+                let rc = unsafe {
+                    nix::libc::socketpair(nix::libc::AF_UNIX, kind, 0, pair.as_mut_ptr())
+                };
+                assert_eq!(
+                    rc, -1,
+                    "non-stream AF_UNIX socketpair type {kind} must be denied"
+                );
+                assert_eq!(last_errno(), nix::libc::EPERM);
+            }
+            let rc = unsafe {
+                nix::libc::syscall(
+                    nix::libc::SYS_io_uring_setup,
+                    0u32,
+                    std::ptr::null::<nix::libc::c_void>(),
+                )
+            };
+            assert_eq!(rc, -1, "io_uring_setup must be denied");
+            assert_eq!(last_errno(), nix::libc::EPERM);
+        }
+        "allow" => {
+            let fd = unsafe {
+                nix::libc::socket(
+                    nix::libc::AF_UNIX,
+                    nix::libc::SOCK_STREAM | nix::libc::SOCK_CLOEXEC,
+                    0,
+                )
+            };
+            assert!(fd >= 0, "tailscale-style child must keep AF_UNIX sockets");
+            unsafe { nix::libc::close(fd) };
+            let mut pair = [-1i32; 2];
+            let rc = unsafe {
+                nix::libc::socketpair(
+                    nix::libc::AF_UNIX,
+                    nix::libc::SOCK_STREAM,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "tailscale-style child must keep socketpair");
+            unsafe {
+                nix::libc::close(pair[0]);
+                nix::libc::close(pair[1]);
+            }
+        }
+        other => panic!("unexpected seccomp probe mode {other}"),
+    }
+}
+
+fn seccomp_probe_policy(mode: &str, fallback: bool, deny: bool) -> vh_domain::process::ExitStatus {
+    let exe = std::env::current_exe().expect("current exe");
+    let mut allow = base_allow();
+    allow.push(PathAllow::read(&exe));
+    let mut s = spec(
+        exe.to_str().expect("exe path"),
+        &["--exact", "seccomp_probe_helper", "--nocapture"],
+    );
+    s.fs_allow = allow;
+    s.landlock_abi8_fallback = fallback;
+    s.deny_unix_sockets = deny;
+    s.env
+        .insert("VH_SECCOMP_PROBE".to_string(), mode.to_string());
+    let host = SystemProcessHost;
+    let child = host.spawn(&s).expect("spawn seccomp probe");
+    exited(child.wait(Duration::from_secs(10)))
+}
+
+#[test]
+fn abi8_fallback_spawns_with_vaultwarden_unix_socket_denial() {
+    let abi = host_landlock_abi();
+    if abi < 8 {
+        eprintln!(
+            "SKIP abi8_fallback_spawns_with_vaultwarden_unix_socket_denial: host ABI {abi} < 8"
+        );
+        return;
+    }
+    let denied = seccomp_probe_policy("deny", true, true);
+    assert!(
+        denied.success(),
+        "vaultwarden-style child under ABI8 fallback must fail closed on AF_UNIX sockets"
+    );
+    let allowed = seccomp_probe_policy("allow", true, false);
+    assert!(
+        allowed.success(),
+        "tailscale-style child under ABI8 fallback must keep AF_UNIX sockets"
+    );
 }

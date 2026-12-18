@@ -457,3 +457,21 @@ fn vault_env_strips_prefix_merges_and_rejects_reserved_or_bare_keys() {
         assert!(e.iter().any(|x| x.key() == key), "{key} accepted");
     }
 }
+
+#[test]
+fn landlock_abi8_fallback_is_an_explicit_boolean_key() {
+    assert!(
+        SCHEMA.iter().any(|k| k.name == "VH_LANDLOCK_ABI8_FALLBACK"),
+        "schema must declare VH_LANDLOCK_ABI8_FALLBACK"
+    );
+    let s = ok(&[("VH_LANDLOCK_ABI8_FALLBACK", "true")], &[]);
+    assert!(s.landlock_abi8_fallback());
+    let from_file = ok(&[], &[("VH_LANDLOCK_ABI8_FALLBACK", "true")]);
+    assert!(from_file.landlock_abi8_fallback());
+    assert!(!ok(&[], &[]).landlock_abi8_fallback());
+    let e = errs(&[("VH_LANDLOCK_ABI8_FALLBACK", "maybe")], &[]);
+    assert!(
+        e.iter().any(|x| x.key() == "VH_LANDLOCK_ABI8_FALLBACK"),
+        "invalid boolean must be rejected"
+    );
+}

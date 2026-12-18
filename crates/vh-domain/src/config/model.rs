@@ -244,6 +244,7 @@ pub struct Settings {
     pub(crate) sync_interval: Option<Duration>,
     pub(crate) backup: BackupSettings,
     pub(crate) vault_env: Vec<(String, String)>,
+    pub(crate) landlock_abi8_fallback: bool,
 }
 
 impl Settings {
@@ -278,6 +279,11 @@ impl Settings {
     pub fn vault_env(&self) -> &[(String, String)] {
         &self.vault_env
     }
+
+    /// Whether the explicit ABI 8 Landlock fallback is enabled.
+    pub fn landlock_abi8_fallback(&self) -> bool {
+        self.landlock_abi8_fallback
+    }
 }
 
 impl fmt::Debug for Settings {
@@ -295,6 +301,7 @@ impl fmt::Debug for Settings {
             .field("s3", &self.s3)
             .field("sync_interval", &self.sync_interval)
             .field("backup", &self.backup)
+            .field("landlock_abi8_fallback", &self.landlock_abi8_fallback)
             .field("vault_env", &redacted_env)
             .finish()
     }

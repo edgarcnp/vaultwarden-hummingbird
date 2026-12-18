@@ -173,3 +173,27 @@ fn allowlists_use_exact_device_files_and_merge_baseline_env() {
     assert_eq!(env.get("TZ"), Some(&"UTC"));
     assert_eq!(env.get("SIGNUPS_ALLOWED"), Some(&"true"));
 }
+
+#[test]
+fn abi8_fallback_marks_every_child_and_only_forbids_unix_sockets_in_vaultwarden() {
+    let root = std::path::Path::new("/tmp/vh-services-abi8");
+    let cfg = settings(root, &[("VH_LANDLOCK_ABI8_FALLBACK", "true")]);
+    let progs = programs(root);
+    let vw = vaultwarden_spec(&cfg, &progs);
+    assert!(vw.landlock_abi8_fallback);
+    assert!(vw.deny_unix_sockets);
+    for spec in [
+        tailscaled_spec(&cfg, &progs),
+        tailscale_up_spec(&cfg, &progs, None),
+        tailscale_serve_spec(&cfg, &progs),
+        tailscale_serve_clear_spec(&cfg, &progs).expect("clear"),
+        tailscale_serve_status_spec(&cfg, &progs, root.join("status")),
+    ] {
+        assert!(spec.landlock_abi8_fallback);
+        assert!(!spec.deny_unix_sockets);
+    }
+    let default = settings(root, &[]);
+    let vw = vaultwarden_spec(&default, &progs);
+    assert!(!vw.landlock_abi8_fallback);
+    assert!(!vw.deny_unix_sockets);
+}

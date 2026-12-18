@@ -42,6 +42,14 @@ key, or a host that already gives an attacker root is not a container escape.
 - The supervisor is PID 1, runs as uid 65532 with no capabilities and
   `no_new_privs`, and isolates each child with a per-child Landlock
   filesystem allowlist and signal/abstract-UNIX-socket scopes (ABI 9+).
+  `VH_LANDLOCK_ABI8_FALLBACK=true` explicitly permits ABI 8 and applies a
+  Vaultwarden seccomp filter that blocks `socket(AF_UNIX, ...)`,
+  non-stream `AF_UNIX` socketpairs, and `io_uring_setup` (only Tokio's
+  internal stream socketpair remains); the filter stays active on ABI 9+
+  hosts when the flag is set. Tailscaled and the short-lived `tailscale` CLI
+  still retain `AF_UNIX` for the `/state/node` LocalAPI socket, so ABI 8
+  mode has weaker pathname-socket isolation for them than ABI 9. ABI 7 and
+  older always fail closed.
 - The S3 bucket holds the node identity, signing keys, and vault files. Treat
   write access to it as equivalent to access to the vault.
 - An env file with other-user permission bits (for example a host-owned

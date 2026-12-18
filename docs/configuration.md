@@ -46,6 +46,7 @@ allow the default to apply; empty `VAULTWARDEN_*` values remove the variable.
 | --- | --- | --- |
 | `VH_GATE_PORT` | `8080` | Public gate port, 1-65535. |
 | `VH_VAULT_PORT` | gate port + 1 | Loopback Vaultwarden port; must differ from gate port. |
+| `VH_LANDLOCK_ABI8_FALLBACK` | `false` | Accept Landlock ABI 8 and apply the Vaultwarden seccomp socket restriction; ABI 7 and older still fail closed. |
 | `VH_TAILSCALE_AUTHKEY` | none | Secret auth key for first join. |
 | `VH_TAILSCALE_HOSTNAME` | `vaultwarden-hummingbird` | DNS label. |
 | `VH_TAILSCALE_SERVE` | `true` | Publish the vault through `tailscale serve`. |
@@ -59,6 +60,21 @@ is a symlink or not a regular file fails validation.
 
 Tailscale always runs with `--tun=userspace-networking`. There is no TUN or
 multi-uid mode.
+
+### Landlock ABI 8 fallback
+
+The default requires Landlock ABI 9 or newer for full pathname UNIX-socket
+isolation. `VH_LANDLOCK_ABI8_FALLBACK=true` permits ABI 8 on hosts that
+expose only ABI 8 (for example some PaaS kernels), and keeps the Vaultwarden
+seccomp filter active even when the host already exposes ABI 9 or newer. The
+Vaultwarden child runs under a seccomp filter that denies
+`socket(AF_UNIX, ...)`, non-stream `AF_UNIX` `socketpair` calls, and
+`io_uring_setup`, while allowing the internal `AF_UNIX` `SOCK_STREAM`
+socketpair Tokio uses for signal handling. The `tailscaled` and short-lived
+`tailscale` children keep `AF_UNIX` for `/state/node/tailscaled.sock`; on
+ABI 8 their protection against pathname UNIX sockets outside the allowed paths
+is weaker than on ABI 9. Enable this only on a trusted single-service host and
+prefer ABI 9+ where available. ABI 7 and older always fail closed.
 
 ## S3 state sync
 

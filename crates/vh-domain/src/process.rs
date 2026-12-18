@@ -38,6 +38,11 @@ pub struct ProcessSpec {
     pub env: BTreeMap<String, String>,
     pub fs_allow: Vec<PathAllow>,
     pub stdout_path: Option<PathBuf>,
+    /// Permit the explicit Landlock ABI 8 fallback for this child.
+    pub landlock_abi8_fallback: bool,
+    /// Apply the seccomp fallback filter denying AF_UNIX sockets except
+    /// Tokio's internal stream socketpair, plus io_uring setup.
+    pub deny_unix_sockets: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
