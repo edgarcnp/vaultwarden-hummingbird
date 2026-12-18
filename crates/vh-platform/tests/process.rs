@@ -61,8 +61,70 @@ fn exited(status: WaitOutcome) -> vh_domain::process::ExitStatus {
     }
 }
 
+const MIN_LANDLOCK_ABI: i64 = 9;
+
+fn host_landlock_abi() -> i64 {
+    // LANDLOCK_CREATE_RULESET_VERSION == 1; returns the ABI or -errno.
+    let rc = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<nix::libc::c_void>(),
+            0usize,
+            1u32,
+        )
+    };
+    if rc < 0 { 0 } else { rc as i64 }
+}
+
+fn should_ci_best_effort_skip(abi: i64, ci: bool) -> bool {
+    ci && abi < MIN_LANDLOCK_ABI
+}
+
+fn ci_best_effort_skip(test: &str) -> bool {
+    let ci = matches!(std::env::var("CI").as_deref(), Ok("true") | Ok("1"));
+    let abi = host_landlock_abi();
+    if !should_ci_best_effort_skip(abi, ci) {
+        return false;
+    }
+    eprintln!("SKIP {test}: host Landlock ABI {abi} < {MIN_LANDLOCK_ABI} (CI best-effort)");
+    true
+}
+
+#[test]
+fn ci_best_effort_skips_only_below_abi_nine() {
+    assert!(should_ci_best_effort_skip(8, true));
+    assert!(!should_ci_best_effort_skip(9, true));
+    assert!(!should_ci_best_effort_skip(11, true));
+    assert!(!should_ci_best_effort_skip(8, false));
+}
+
+#[test]
+fn spawn_enforces_landlock_abi_nine_or_fails_closed() {
+    let abi = host_landlock_abi();
+    let host = SystemProcessHost;
+    let result = host.spawn(&spec("/bin/sh", &["-c", "exit 0"]));
+    if abi >= MIN_LANDLOCK_ABI {
+        let child = result.expect("spawn");
+        assert!(matches!(
+            child.wait(Duration::from_secs(5)),
+            WaitOutcome::Exited(status) if status.success()
+        ));
+    } else {
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("spawn must fail closed below Landlock ABI 9"),
+        };
+        let msg = format!("{err:?}");
+        assert!(msg.contains("Landlock"), "unexpected spawn error: {msg}");
+        eprintln!("Landlock ABI {abi} < {MIN_LANDLOCK_ABI}: verified fail-closed refusal");
+    }
+}
+
 #[test]
 fn spawn_waits_and_reports_exit_code() {
+    if ci_best_effort_skip("spawn_waits_and_reports_exit_code") {
+        return;
+    }
     let host = SystemProcessHost;
     let child = host
         .spawn(&spec("/bin/sh", &["-c", "exit 7"]))
@@ -83,6 +145,9 @@ fn spawn_waits_and_reports_exit_code() {
 
 #[test]
 fn wait_times_out_while_child_is_still_running() {
+    if ci_best_effort_skip("wait_times_out_while_child_is_still_running") {
+        return;
+    }
     let host = SystemProcessHost;
     let child = host
         .spawn(&spec("/bin/sh", &["-c", "sleep 30"]))
@@ -97,6 +162,9 @@ fn wait_times_out_while_child_is_still_running() {
 
 #[test]
 fn signal_terminates_the_child_process_group() {
+    if ci_best_effort_skip("signal_terminates_the_child_process_group") {
+        return;
+    }
     let host = SystemProcessHost;
     let child = host
         .spawn(&spec("/bin/sh", &["-c", "sleep 30 & wait"]))
@@ -119,6 +187,9 @@ fn signal_terminates_the_child_process_group() {
 
 #[test]
 fn spawn_clears_inherited_env_and_grants_only_spec_env() {
+    if ci_best_effort_skip("spawn_clears_inherited_env_and_grants_only_spec_env") {
+        return;
+    }
     let host = SystemProcessHost;
     let mut s = spec("/bin/sh", &["-c", "printf '%s' \"$ONLY|$HOME\""]);
     s.env.insert("ONLY".into(), "yes".into());
@@ -141,6 +212,9 @@ fn spawn_clears_inherited_env_and_grants_only_spec_env() {
 
 #[test]
 fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
+    if ci_best_effort_skip("spawn_sets_no_new_privs_and_unblocks_stop_signals") {
+        return;
+    }
     let host = SystemProcessHost;
     let out_path = std::env::temp_dir().join(format!(
         "vh-proc-nnp-{}-{:?}.out",
@@ -173,12 +247,18 @@ fn spawn_sets_no_new_privs_and_unblocks_stop_signals() {
 
 #[test]
 fn missing_program_is_reported_as_spawn_error() {
+    if ci_best_effort_skip("missing_program_is_reported_as_spawn_error") {
+        return;
+    }
     let host = SystemProcessHost;
     assert!(host.spawn(&spec("/nonexistent/program", &[])).is_err());
 }
 
 #[test]
 fn allowlist_denies_proc_entries_outside_self() {
+    if ci_best_effort_skip("allowlist_denies_proc_entries_outside_self") {
+        return;
+    }
     let parent = std::process::id().to_string();
     let host = SystemProcessHost;
     let s = spec(
@@ -199,6 +279,9 @@ fn allowlist_denies_proc_entries_outside_self() {
 
 #[test]
 fn allowlist_permits_reads_only_under_allowed_roots() {
+    if ci_best_effort_skip("allowlist_permits_reads_only_under_allowed_roots") {
+        return;
+    }
     let root = scratch("allow-list");
     let allowed = root.join("allowed");
     let denied = root.join("denied");
@@ -230,6 +313,9 @@ fn allowlist_permits_reads_only_under_allowed_roots() {
 
 #[test]
 fn file_allowlist_rule_grants_only_that_file() {
+    if ci_best_effort_skip("file_allowlist_rule_grants_only_that_file") {
+        return;
+    }
     let root = scratch("allow-file");
     let allowed = root.join("allowed");
     std::fs::create_dir_all(&allowed).unwrap();
@@ -253,6 +339,9 @@ fn file_allowlist_rule_grants_only_that_file() {
 
 #[test]
 fn write_allowlist_allows_creation_only_in_writable_roots() {
+    if ci_best_effort_skip("write_allowlist_allows_creation_only_in_writable_roots") {
+        return;
+    }
     let root = scratch("allow-write");
     let writable = root.join("writable");
     let denied = root.join("denied");
@@ -283,6 +372,9 @@ fn write_allowlist_allows_creation_only_in_writable_roots() {
 
 #[test]
 fn sandboxed_child_cannot_signal_a_sibling_outside_its_domain() {
+    if ci_best_effort_skip("sandboxed_child_cannot_signal_a_sibling_outside_its_domain") {
+        return;
+    }
     let mut sibling = std::process::Command::new("/bin/sh")
         .args(["-c", "sleep 30"])
         .spawn()
@@ -307,6 +399,9 @@ fn sandboxed_child_cannot_signal_a_sibling_outside_its_domain() {
 
 #[test]
 fn signaling_an_exited_child_is_a_noop() {
+    if ci_best_effort_skip("signaling_an_exited_child_is_a_noop") {
+        return;
+    }
     let host = SystemProcessHost;
     let child = host
         .spawn(&spec("/bin/sh", &["-c", "exit 0"]))
