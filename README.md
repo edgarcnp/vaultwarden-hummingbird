@@ -156,7 +156,7 @@ More cases: [troubleshooting](docs/operations.md#troubleshooting).
 | [Backups](docs/backup.md) | SQLite dumps, manifests, restore, retention |
 | [Operations](docs/operations.md) | Deploy, upgrade, rollback, troubleshooting |
 | [Development](docs/development.md) | Build, test, source map, house rules |
-| [Releasing](docs/releasing.md) | Tags, workflows, image retention |
+| [Releasing](docs/releasing.md) | Tags, workflows, release notes, image retention |
 | [Clean-slate supervisor](docs/clean-slate.md) | Full migration details and known gaps |
 | [Security policy](SECURITY.md) | Reporting and scope |
 

@@ -2,7 +2,9 @@
 # no versions: it builds whatever ARG pins the Containerfile holds (Renovate
 # owns the bumps). Every tag push publishes one manifest list under the
 # version tag and the commit alias (`sha-<12>`); a stable release also moves
-# `:latest`. Every tag on a release resolves to the same digest.
+# `:latest`. Every tag on a release resolves to the same digest. After the
+# manifest and attestations succeed, a tag push also creates a GitHub Release
+# whose notes list commits since the previous tag and any versioned highlights.
 name: Publish
 
 on:
@@ -248,6 +250,40 @@ jobs:
           subject-digest: ${{ needs.manifest.outputs.digest }}
           sbom-path: sbom.spdx.json
           push-to-registry: true
+
+  # Create the GitHub Release only after the image manifest and its
+  # attestations succeeded. Notes list commits since the previous tag and
+  # prepend docs/releases/<tag>.md when present; prerelease tags stay marked
+  # prerelease (matching :latest behavior above).
+  release:
+    name: release
+    needs:
+      - manifest
+      - provenance
+      - sbom
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Need full history and tags to find the previous release tag.
+          fetch-depth: 0
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          notes="$RUNNER_TEMP/release-notes.md"
+          scripts/generate-release-notes.sh "$tag" "$notes"
+          args=(--title "$tag" --notes-file "$notes")
+          if [[ "$tag" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$tag" "${args[@]}"
 
   # ghcr.io keeps every package version forever, and the tag list is what users
   # see: each release leaves four versions behind (the manifest list, two

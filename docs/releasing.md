@@ -11,8 +11,36 @@ matches it.
 2. Refresh `Cargo.lock` so the four workspace package entries carry the same
    version (running `cargo check --workspace` updates them), then confirm
    `cargo test --workspace --locked` succeeds.
-3. Commit `Cargo.toml` and `Cargo.lock` together, then tag the commit
-   `vX.Y.Z` with the same version and push the tag.
+3. Optionally add `docs/releases/vX.Y.Z.md` with curated highlights,
+   breaking changes, migration steps, or security notes. The release workflow
+   inserts it under `## Highlights` when present.
+4. Commit `Cargo.toml`, `Cargo.lock`, and the optional highlights file
+   together, then tag the commit `vX.Y.Z` with the same version and push the
+   tag.
+
+## Release notes
+
+The Publish workflow creates a GitHub Release for every `v*` tag after the
+image build, manifest push, provenance attestation, and SBOM attestations
+succeed. `scripts/generate-release-notes.sh` builds the body:
+
+- `## Highlights` comes from `docs/releases/<tag>.md` when that file is
+  present and non-empty.
+- `## What Changed` lists the commits from the previous reachable release
+  tag to this tag (or all commits reachable from the tag when it is the first
+  release).
+- A `Full Changelog` compare link is appended when `GITHUB_REPOSITORY` is
+  set (as it is in GitHub Actions).
+
+Tags containing `-` (for example `v2.0.0-rc.1`) are created as prereleases.
+To preview notes locally before tagging, create the tag locally and run:
+
+```sh
+scripts/generate-release-notes.sh vX.Y.Z /tmp/release-notes.md
+```
+
+The script needs full history and tags (in Actions, checkout uses
+`fetch-depth: 0`). Existing tags are not backfilled automatically.
 
 ## Workflows
 
@@ -24,7 +52,8 @@ matches it.
 - **Publish** (`.github/workflows/publish.yml`): on `v*` tags builds both
   arches, smoke-tests each, pushes per-arch tags, publishes a multi-arch
   manifest under the version tag and `sha-<12>` alias, moves `:latest` for
-  stable tags, attests provenance and SBOMs, and prunes old package versions.
+  stable tags, attests provenance and SBOMs, creates the GitHub Release with
+  generated notes after those jobs succeed, and prunes old package versions.
 - **Lint (extra)** and **Pins**: verify supply-chain pins, run
   actionlint/shellcheck/hadolint, `cargo audit --deny warnings`, and
   recompute Containerfile digests.

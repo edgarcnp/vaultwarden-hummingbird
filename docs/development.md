@@ -47,7 +47,7 @@ crates/vh-app/            config plan, services, sync/backup engines, gate, supe
 crates/vh-supervisor/     entrypoint binary (boot and --healthcheck)
 Containerfile             multi-stage image build
 compose.yaml              local container runner
-scripts/                  smoke, pin verification, lint, image pruning
+scripts/                  smoke, release notes, pin verification, lint, image pruning
 docs/                     operator and developer documentation
 ```
 
