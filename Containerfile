@@ -6,8 +6,8 @@
 # UPSTREAM VERSIONS — Renovate-managed: its regexes match these exact ARG
 # lines, never reformat them.
 
-ARG VW_VERSION=1.37.5
-ARG WEB_VAULT_VERSION=v2026.11.2
+ARG VW_VERSION=1.38.0
+ARG WEB_VAULT_VERSION=v2026.11.5
 ARG TAILSCALE_VERSION=1.106.6
 
 # UPSTREAM CHECKSUMS — sha256 digests of the release artifacts. No datasource
@@ -15,9 +15,9 @@ ARG TAILSCALE_VERSION=1.106.6
 # each version bump, CI recomputes them), so never hand-edit a digest.
 
 # vaultwarden source tarball; bump with VW_VERSION.
-ARG VW_SHA256=6be37dcc95b91a058ecbe614f1a7acff68ca8d23dc2c016cec18517c7173e4cc
+ARG VW_SHA256=0a619473e7b66bad9e8c6005a55591a2cd99de21b88fe586b60dd473e46b8c92
 # web-vault tarball; bump with WEB_VAULT_VERSION.
-ARG WEB_VAULT_SHA256=66f0504625ded1f4a5a7767640aa53994a85e2c3c6abb0296dd6f47f6ec06582
+ARG WEB_VAULT_SHA256=fe02e89015cc97632db06f9f785c189dc421f021f4cbfc9749ef0162ca52c99d
 # per-arch tarballs; bump with TAILSCALE_VERSION.
 ARG TAILSCALE_SHA256_AMD64=c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7
 ARG TAILSCALE_SHA256_ARM64=76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd37853ed0c28
@@ -29,8 +29,8 @@ ARG TAILSCALE_SHA256_ARM64=76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd
 # the -openssl variant (ships libssl/libcrypto, so the runtime needs no
 # hand-copied OpenSSL from the builder).
 
-ARG BUILDER_IMAGE=registry.access.redhat.com/hi/rust:latest-builder@sha256:38a0a51cc5ab58ba9a7806a17ccb6ee7d0db76fec1cf94e28f4297da61dc7cf4
-ARG RUNTIME_IMAGE=registry.access.redhat.com/hi/core-runtime:latest-openssl@sha256:5937ae7f9cbded449cca8eed2cc9b09bee28391304356f9917744baef1551e5b
+ARG BUILDER_IMAGE=registry.access.redhat.com/hi/rust:latest-builder@sha256:829e22092ebe858d5f1d7bac2854d6674c8f0de00b8fd0a514c07430b3e3480d
+ARG RUNTIME_IMAGE=registry.access.redhat.com/hi/core-runtime:latest-openssl@sha256:1eeb3faaae9a20afb62f65aab65db449c8f87b3e5912f81443087b26caff04d8
 
 # BUILD KNOB — the authoritative doc for the build arg; override with
 # --build-arg (compose passes VAULTWARDEN_WEB_VAULT through from the env).

@@ -26,8 +26,8 @@ fetch "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellche
   "$work/shellcheck.tar.xz"
 tar -xJf "$work/shellcheck.tar.xz" -C "$work"
 
-fetch "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64" \
-  "a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244" \
+fetch "https://github.com/hadolint/hadolint/releases/download/v2.17.0/hadolint-linux-x86_64" \
+  "f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3" \
   "$work/hadolint"
 chmod +x "$work/hadolint"
 
