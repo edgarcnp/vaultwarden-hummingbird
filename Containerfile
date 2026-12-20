@@ -7,7 +7,7 @@
 # lines, never reformat them.
 
 ARG VW_VERSION=1.37.5
-ARG WEB_VAULT_VERSION=v2026.11.2
+ARG WEB_VAULT_VERSION=v2026.11.5
 ARG TAILSCALE_VERSION=1.106.6
 
 # UPSTREAM CHECKSUMS — sha256 digests of the release artifacts. No datasource
