@@ -27,6 +27,9 @@ jobs:
       - name: Verify supply-chain pins
         run: scripts/verify-pins.sh
 
+      - name: Prune script regression tests
+        run: scripts/test-prune-image-versions.sh
+
       - name: actionlint, shellcheck, hadolint
         run: scripts/lint-extra.sh
 

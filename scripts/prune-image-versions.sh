@@ -11,9 +11,14 @@
 # What a release owns: the manifest tag `X.Y.Z` (or `X.Y.Z-<prerelease>`;
 # publish.yml strips the `v` from the git tag), the two per-arch tags
 # `X.Y.Z-amd64` and `X.Y.Z-arm64` (older releases carry the `v` prefix), the
-# commit alias `sha-<12>` on the same manifest, and the attestation index
-# tagged `sha256-<digest of the manifest list>`. The newest stable list also
+# commit alias `sha-<12>` on the same manifest, and the attestation indexes
+# tagged `sha256-<digest>`: one at the manifest-list digest and one per
+# platform manifest digest (the per-arch SBOMs). The newest stable list also
 # carries `:latest`, which therefore never falls into the prune set.
+#
+# Older runs left per-arch attestation indexes behind: their tag names a
+# subject digest with no live image version in the package, so these indexes
+# and their untagged bundles are collected too.
 #
 # Safety: a version carrying tags is deleted only when *all* of them are in the
 # computed prune set, so a tag the script cannot attribute - a manual
@@ -245,6 +250,17 @@ while read -r release; do
   digest=$(manifest_digest "$release") || digest=
   if [ -n "$digest" ]; then
     printf 'sha256-%s\n' "${digest#sha256:}" >>"$prune_tags"
+    # Each arch's SBOM attestation is tagged with its platform manifest digest,
+    # not the manifest-list digest: include those tags so a pruned release's
+    # per-arch attestation indexes are attributable and deleted with it.
+    if children=$(index_children "$digest"); then
+      while read -r child; do
+        [ -n "$child" ] || continue
+        printf 'sha256-%s\n' "$child" >>"$prune_tags"
+      done <<<"$children"
+    else
+      echo "prune: warning: cannot read the children of $release; its per-arch attestation versions stay" >&2
+    fi
     # The commit alias names the same manifest version; include it so a
     # version carrying `sha-<12>` is still attributable as a release.
     jq -r --arg d "$digest" \
@@ -255,6 +271,36 @@ while read -r release; do
     echo "prune: warning: no manifest digest for tag $release; its attestation version stays" >&2
   fi
 done <<<"$pruned"
+
+prune_json=$(jq -R -s 'split("\n") | map(select(length > 0))' "$prune_tags")
+
+# Orphaned per-arch attestation indexes from releases pruned before the
+# per-arch digest tags were attributed: their subject digest is not backed by
+# a live package version anymore (the image version was deleted in an earlier
+# run). A version is live when it is untagged, or when it is not an
+# attestation-only index and not every tag it carries is being pruned now.
+live_subjects=$(jq -r --argjson prune "$prune_json" '
+  .[]
+  | { name, tags: (.metadata.container.tags // []) }
+  | select(
+      (.tags | length == 0)
+      or (
+        (.tags | map(startswith("sha256-")) | all | not)
+        and ([.tags[] as $t | ($prune | index($t)) != null] | all | not)
+      )
+    )
+  | .name' "$tmpdir/versions.json")
+
+while read -r tag; do
+  case $tag in
+    sha256-*) ;;
+    *) continue ;;
+  esac
+  subject=${tag#sha256-}
+  [[ $subject =~ ^[0-9a-f]{64}$ ]] || continue
+  grep -qxF "sha256:$subject" <<<"$live_subjects" && continue
+  printf '%s\n' "$tag" >>"$prune_tags"
+done < <(jq -r '.[].metadata.container.tags[]?' "$tmpdir/versions.json" | sort -u)
 
 prune_json=$(jq -R -s 'split("\n") | map(select(length > 0))' "$prune_tags")
 
