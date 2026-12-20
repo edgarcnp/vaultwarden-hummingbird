@@ -170,7 +170,7 @@ index_children() { # index_children REF -> child digests (sha256: stripped), one
   registry_auth || return 1
   curl -fsS --max-time 60 --retry 3 --retry-delay 2 \
     -H @"$registry_header" \
-    -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+    -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
     "$registry_url/v2/$owner/$package/manifests/$1" |
     jq -r '.manifests[]?.digest | sub("^sha256:"; "")'
 }

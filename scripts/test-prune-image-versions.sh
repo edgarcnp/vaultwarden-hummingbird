@@ -109,6 +109,22 @@ if [ "$head_only" = true ]; then
   exit 0
 fi
 kids=$(awk -F '\t' -v r="$ref" '$1 == r && $2 == "children" { print $3; exit }' "$STUB_MAP")
+if [ -z "$kids" ] && [[ $ref == sha256:* ]]; then
+  accept=
+  prev=
+  for arg in "$@"; do
+    if [ "$prev" = "-H" ]; then
+      case $arg in
+        Accept:*) accept=$arg ;;
+      esac
+    fi
+    prev=$arg
+  done
+  if [[ $accept != *application/vnd.oci.image.manifest.v1+json* ]]; then
+    echo 'curl: (22) The requested URL returned error: 404' >&2
+    exit 22
+  fi
+fi
 if [ -n "$kids" ]; then
   printf '%s' "$kids" | tr ' ' '\n' |
     jq -R -s 'split("\n") | map(select(length > 0) | {digest: ("sha256:" + .)}) | {manifests: .}'
@@ -163,5 +179,9 @@ grep -qF "prune: would delete untagged 39 " <<<"$output" &&
   fail "kept amd64 SBOM bundle was selected for deletion"
 grep -qF "prune: would delete untagged 40 " <<<"$output" &&
   fail "kept arm64 SBOM bundle was selected for deletion"
+
+if grep -qF "curl:" <<<"$output"; then
+  fail "index_children probe emitted a curl error"
+fi
 
 echo "test-prune-image-versions: ok"
