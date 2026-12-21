@@ -52,19 +52,19 @@ The script needs full history and tags (in Actions, checkout uses
 - **Publish** (`.github/workflows/publish.yml`): on `v*` tags builds both
   arches, smoke-tests each, pushes per-arch tags, publishes a multi-arch
   manifest under the version tag and `sha-<12>` alias, moves `:latest` for
-  stable tags, attests provenance and SBOMs, creates the GitHub Release with
-  generated notes after those jobs succeed, and prunes old package versions.
+  stable tags, attests provenance and SBOMs, and creates the GitHub Release
+  with generated notes after those jobs succeed. It never prunes.
 - **Lint (extra)** and **Pins**: verify supply-chain pins, run
   actionlint/shellcheck/hadolint, `cargo audit --deny warnings`, and
   recompute Containerfile digests.
 
 ## Retention
 
-The publish/release prune keeps the three newest releases' tags and
-attestations; `scripts/prune-image-versions.sh` refuses to touch versions it
-cannot attribute to an older release. Manual retention runs use the Prune
-workflow (dry run by default); a manual Publish dispatch also defaults its
-prune to a dry run unless `prune_dry_run=false` is chosen.
+Retention is manual: releases never prune package versions automatically.
+The Prune workflow keeps the three newest releases' tags and attestations by
+default (`keep` changes the window); `scripts/prune-image-versions.sh`
+refuses to touch versions it cannot attribute to an older release. The
+workflow is a dry run unless `dry_run=false` is chosen.
 
 ## Verify a release
 

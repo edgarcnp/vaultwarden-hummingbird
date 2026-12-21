@@ -1,9 +1,8 @@
-# Manual retention run. publish.yml prunes as part of a release; this workflow
-# is for tidying the registry in between - after a policy change, or when a
-# prune left something behind - without building or publishing anything.
-# Same script, same rules: a released image is never half-deleted, kept
-# releases keep their attestation payloads, and the run is a dry run unless
-# you say otherwise.
+# Manual retention run. Releases never prune automatically; run this workflow
+# to tidy the registry - after a policy change, or when a prune left something
+# behind - without building or publishing anything. Same script, same rules:
+# a released image is never half-deleted, kept releases keep their attestation
+# payloads, and the run is a dry run unless you say otherwise.
 name: Prune
 
 on:
@@ -21,9 +20,7 @@ on:
 # Two prunes at once would race on the same versions, and a cancelled run can
 # leave half a release behind.
 concurrency:
-  # Shared with Publish: a manual prune and a release prune delete from the
-  # same package version list and must never run concurrently.
-  group: publish
+  group: prune
   cancel-in-progress: false
 
 permissions:
