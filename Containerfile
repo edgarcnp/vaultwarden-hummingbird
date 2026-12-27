@@ -30,7 +30,7 @@ ARG TAILSCALE_SHA256_ARM64=76acc25127c51ea02241030e996e986144d8b9e1097140bba84bd
 # hand-copied OpenSSL from the builder).
 
 ARG BUILDER_IMAGE=registry.access.redhat.com/hi/rust:latest-builder@sha256:829e22092ebe858d5f1d7bac2854d6674c8f0de00b8fd0a514c07430b3e3480d
-ARG RUNTIME_IMAGE=registry.access.redhat.com/hi/core-runtime:latest-openssl@sha256:1eeb3faaae9a20afb62f65aab65db449c8f87b3e5912f81443087b26caff04d8
+ARG RUNTIME_IMAGE=registry.access.redhat.com/hi/core-runtime:latest-openssl@sha256:343a3fb5fcb718cf53f56281d3b557f363d034fc708f5998c89ba95e0114536c
 
 # BUILD KNOB — the authoritative doc for the build arg; override with
 # --build-arg (compose passes VAULTWARDEN_WEB_VAULT through from the env).
